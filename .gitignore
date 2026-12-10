@@ -28,7 +28,11 @@ wandb/
 .idea/
 .DS_Store
 
-# Test and coverage artifacts
-.pytest_cache/
-.coverage
-htmlcov/
+# Trained models (make models) and the LaTeX build
+models/
+paper/_build/
+*.aux
+*.log
+*.bbl
+*.blg
+*.synctex.gz

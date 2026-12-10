@@ -1,0 +1,65 @@
+% written by tools/settings_table.py from the presets; do not edit by hand
+\begin{table*}[p]
+\centering
+\caption{Settings of every experiment, generated from the released presets (configs/). In every scenario, decisions are taken every $5$~s and the process noise is $1\times10^{-7}$~km/s$^2$. $\mathcal{U}$ denotes a uniform distribution.}
+\label{tab:experiment-reproducibility}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.19\textwidth}>{\raggedright\arraybackslash}p{0.255\textwidth}>{\raggedright\arraybackslash}p{0.255\textwidth}>{\raggedright\arraybackslash}p{0.255\textwidth}@{}}
+\toprule
+\textbf{Setting} & \textbf{Phase I} & \textbf{Phase II} & \textbf{Phase III} \\
+\midrule
+\multicolumn{4}{@{}l}{\bfseries Scenario} \\
+Sensors & 1 ground sensor at $0^\circ$ latitude and longitude & 12 space-based telescopes in 3 orbital planes & 2 telescopes and 2 radars at 4 ground sites, $\pm$4$^\circ$ latitude and longitude \\
+Catalogue objects & $30$ & $20{,}000$ & 240 to 1{,}920 \\
+Candidates $K$ & $30$, plus a hold action & $60$ & $60$ \\
+Training / evaluation episode & 5.56~h / 5.56~h & 12~h / 12~h & 5.56~h / 5~h \\
+Evaluation / tuning episodes & 100 / 48 & 48 / 16 & 48 / 48 \\
+\midrule
+\multicolumn{4}{@{}l}{\bfseries RSO population} \\
+Semimajor axis & $\mathcal{U}[7{,}000, 7{,}150]$~km & $\mathcal{U}[6{,}800, 7{,}200]$~km & $\mathcal{U}[7{,}000, 7{,}150]$~km \\
+Eccentricity & $\mathcal{U}[0, 5\times10^{-3}]$ & $\mathcal{U}[0, 0.02]$ & $\mathcal{U}[0, 5\times10^{-3}]$ \\
+Inclination / RAAN & $\mathcal{U}[35, 85]^\circ$ / $0^\circ$ & $\mathcal{U}[0, 100]^\circ$ / $\mathcal{U}[0, 360)^\circ$ & planes through the band of $\pm15^\circ$ swept by the sites \\
+Diameter & $\mathcal{U}[0.1, 5]$~m & $\mathcal{U}[0.1, 5]$~m & $\mathcal{U}[0.1, 5]$~m (log-uniform) \\
+Initial $\sigma_R/\sigma_T/\sigma_N$ & $\mathcal{U}[1, 2]$ / $\mathcal{U}[3, 6]$ / $\mathcal{U}[1, 2]$~km & $\mathcal{U}[1, 5]$ / $\mathcal{U}[2, 20]$ / $\mathcal{U}[1, 5]$~km & $\mathcal{U}[1, 2]$ / $\mathcal{U}[3, 6]$ / $\mathcal{U}[1, 2]$~km \\
+Initial $\sigma_v$ / age & $\mathcal{U}[1\times10^{-3}, 2\times10^{-3}]$~km/s / $\mathcal{U}[500, 3{,}000]$~s & $\mathcal{U}[1\times10^{-3}, 5\times10^{-3}]$~km/s / $\mathcal{U}[100, 10{,}000]$~s & $\mathcal{U}[1\times10^{-3}, 2\times10^{-3}]$~km/s / $\mathcal{U}[500, 3{,}000]$~s \\
+\midrule
+\multicolumn{4}{@{}l}{\bfseries Sensing} \\
+FoV half-angle & $6^\circ$ & $0.7^\circ$ & $0.7^\circ$ (radar $1^\circ$) \\
+Maximum slew rate & $0.5^\circ$/s & $5^\circ$/s & $5^\circ$/s (radar $3^\circ$/s) \\
+Range gate / elevation mask & $3{,}000$~km / none & none / none & $3{,}200$~km / $10^\circ$ \\
+Measurement noise & position $0.05$~km & angles $4$~arcsec & angles $4$~arcsec; radar $20$~m, $0.02^\circ$ \\
+Pointing & true object & catalogue estimate, misses & catalogue estimate, misses \\
+Quality weights (range / angle / size) & $0.65$ / $0.25$ / $0.1$ & - & - \\
+Earth rotation / lighting & no / no & no / no & yes / Sun below $-12^\circ$, sunlit, magnitude $11$, albedo $0.2$ \\
+\midrule
+\multicolumn{4}{@{}l}{\bfseries Networks} \\
+VISTA & width 32, 4 heads, 1 layer, FF 128; LSTM 64; pointer; $52{,}770$ parameters & width 64, 4 heads, 1 layer, FF 256; LSTM 64; pointer; $98{,}625$ parameters & width 64, 4 heads, 1 layer, FF 256; LSTM 64; pointer; $98{,}625$ parameters \\
+Flat LSTM & MLP 582$\to$512$\to$512; LSTM 512; categorical; $2{,}678{,}816$ parameters & MLP 1229$\to$512$\to$512; LSTM 512; categorical; $3{,}024{,}957$ parameters & MLP 1173$\to$512$\to$512; LSTM 512; categorical; $2{,}996{,}285$ parameters \\
+\midrule
+\multicolumn{4}{@{}l}{\bfseries Training, VISTA} \\
+Imitation teacher & scheduler & rollout planner & scheduler \\
+DAgger iterations / episodes & 6 / 480 per iteration & 6 / 60 per iteration, half kept & 6 / 240 per iteration, half kept \\
+Optimizer & Muon & Muon & Muon \\
+Learning rate & $3.67\times10^{-4}$, cosine & $7.02\times10^{-4}$ & $7.02\times10^{-4}$ \\
+$\gamma$ / $\lambda$ & $0.4$ / $0.974$ & $0.65$ / $0.99$ & $0.65$ / $0.99$ \\
+Entropy / clip & $6.35\times10^{-4}$ / $0.213$ & $3\times10^{-4}$ / $0.2$ & $3\times10^{-4}$ / $0.2$ \\
+Value coef. / grad. norm & $1.5$ / $1.5$ & $2$ / $1.5$ & $2$ / $1.5$ \\
+Minibatch / BPTT & $16{,}384$ / $64$ & $8{,}192$ / $32$ & $8{,}192$ / $32$ \\
+Environments & $12\times128$ & $128\times4$ & $12\times24$ \\
+PPO steps & 32.1~M & 78.6~M & 40.0~M \\
+\midrule
+\multicolumn{4}{@{}l}{\bfseries Training, flat LSTM} \\
+Imitation teacher & scheduler & rollout planner & scheduler \\
+DAgger iterations / episodes & 6 / 480 per iteration & 6 / 58 per iteration, half kept & 6 / 240 per iteration, half kept \\
+Optimizer & Muon & Muon & Muon \\
+Learning rate & $4.87\times10^{-4}$ & $5.05\times10^{-4}$ & $2\times10^{-3}$ \\
+$\gamma$ / $\lambda$ & $0.615$ / $0.999$ & $0.751$ / $0.99$ & $0.65$ / $0.99$ \\
+Entropy / clip & $1.03\times10^{-3}$ / $0.157$ & $1.21\times10^{-4}$ / $0.1$ & $2\times10^{-4}$ / $0.1$ \\
+Value coef. / grad. norm & $0.894$ / $0.747$ & $2$ / $1.5$ & $2$ / $1.5$ \\
+Minibatch / BPTT & $8{,}192$ / $16$ & $16{,}384$ / $32$ & $16{,}384$ / $32$ \\
+Environments & $12\times128$ & $128\times4$ & $12\times48$ \\
+PPO steps & 36.2~M & 78.6~M & 40.0~M \\
+\bottomrule
+\end{tabular}
+\end{table*}

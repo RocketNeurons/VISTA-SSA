@@ -1,221 +1,151 @@
-# VISTA: An Attention-Based Multi-Agent Reinforcement Learning Architecture for Space Situational Awareness Sensor Tasking
+# VISTA
 
-VISTA combines bounded entity-centric attention, a recurrent temporal core, and
-adaptive pointer selection over changing candidate sets. Each agent controls one
-sensor while encoding targets and teammates as entities, supporting
-heterogeneous-network coordination. Shared encoders preserve token-to-object
-correspondence and accommodate changing candidate and teammate counts. All
-agents jointly optimize the same distributed policy under a catalogue-level
-objective, then execute it from their own local observations.
+Attention-based multi-agent reinforcement learning for space situational awareness sensor tasking.
 
-![VISTA render — Phase II scaled to 48 sensors tasking a 20,000-object catalogue, as catalogue uncertainty falls through the end of the episode, then the Phase III heterogeneous cooperative network](assets/vista_showcase.gif)
+![Phase II with 48 sensors and 20,000 objects, then Phase III](assets/vista_showcase.gif)
 
-This repository contains the three paper scenarios (Phase I–III) as native C
-environments, frozen pretrained checkpoints, classical scheduling baselines,
-and the data + scripts behind the paper figures. Everything runs through a
-single `vista` command on top of the public [PufferLib](https://github.com/PufferAI/PufferLib) 3.0 trainer.
+*Phase II with 48 sensors and 20,000 objects, then the ground network of Phase III. Recorded with the first release
+(`v1.0`).*
 
-## Architecture
+Telescopes and radars that keep a catalogue of resident space objects up to date must decide, every few seconds,
+which object each sensor looks at next. A good choice is the object whose next measurement removes the most
+uncertainty from the catalogue, but the candidates change at every step, each sensor sees a different set, and the
+benefit of a measurement lasts long after it.
 
-![VISTA architecture: entity encoding, typed tokens, relational contextualization, temporal state integration, pointer scoring, and masked action selection](assets/vista_architecture.png)
+Classical methods score each sensor-object pair, for example by expected information gain per unit time, and assign
+the sensors jointly. Planners add a look-ahead. Earlier learning approaches used recurrent networks that read every
+candidate as a fixed slot of one long input vector, and were mostly compared with simple greedy rules.
 
----
+VISTA reads each sensor's situation as a set of tokens: the sensor itself, its teammates, and a shortlist of candidate
+objects. Encoders shared by all tokens of a type, self-attention, an LSTM and a pointer over the candidates let one
+small network serve any number of candidates and sensors. Every policy is first taught to imitate a strong classical
+method (DAgger), then improved with PPO, and is compared with that method, a rollout planner, and the recurrent
+baseline of earlier work trained the same way.
 
-## Scenarios and pretrained policies
+This repository holds the code of the paper *VISTA: An Attention-Based Multi-Agent Reinforcement Learning
+Architecture for Space Situational Awareness Sensor Tasking* (under review): the simulators, the policies, the
+classical methods, the training route, every trained model and every evaluation behind a reported number.
 
-| Preset | Scenario | Agents | Catalogue | Policy |
-|---|---|---|---|---|
-| `phase1_vista` | Phase I — single-sensor tasking | 1 | 30 RSOs | VISTA (attention + LSTM + pointer) |
-| `phase1_lstm` | Phase I — recurrent baseline | 1 | 30 RSOs | LSTM |
-| `phase2_vista` | Phase II — LEO constellation, large catalogue | 12 (3 orbits) | 2000 RSOs | VISTA |
-| `phase2_lstm` | Phase II — recurrent baseline | 12 (3 orbits) | 2000 RSOs | LSTM |
-| `phase3_vista` | Phase III — heterogeneous cooperative network | 4 (2 sensor types) | 240 RSOs | VISTA |
+<p align="center"><img src="assets/vista_architecture.png" width="520" alt="VISTA architecture"></p>
 
-Each preset is a frozen `configs/<preset>.ini` + `checkpoints/<preset>.pt` pair.
-SHA-256 hashes and training-run provenance live in
-[checkpoints/manifest.json](checkpoints/manifest.json) and
-[docs/REPRODUCIBILITY.md](docs/REPRODUCIBILITY.md).
+## Scenarios
 
-## Installation
+| | Phase I | Phase II | Phase III |
+|---|---|---|---|
+| Sensors | 1 ground sensor | 12 space-based telescopes, 3 orbital planes | 2 telescopes and 2 radars at 4 ground sites |
+| Objects | 30 | 20,000 (40,000 and 60,000 without retraining) | 240 to 1,920 |
+| Measurements | position | angles only | angles, and range for the radars |
+| Pointing | at the true object | at the catalogue estimate, attempts can miss | same, with Earth rotation and lighting |
 
-Requirements: **Linux x86_64 or WSL2**, **Python 3.12**, a C compiler (`gcc`),
-and `git`. Keep the repository checkout available: presets and checkpoints
-are loaded from its `configs/` and `checkpoints/` directories. GPU is optional (evaluation runs fine on CPU; training is much
-faster on CUDA).
+Every setting is in [configs/](configs), one file per preset, with the Phase III tests in `configs/ablations/`.
+The same numbers as a table are in
+[results/tables/experiment_reproducibility.tex](results/tables/experiment_reproducibility.tex).
+
+## Results
+
+Catalogue mean uncertainty averaged over the episode, in km. The last column is VISTA against the better of the two
+classical methods, paired over the evaluation episodes. Learned policies are the mean and standard deviation over
+three training seeds.
+
+| Scenario | Scheduler | Planner | Flat LSTM | VISTA | VISTA vs best classical |
+|---|---|---|---|---|---|
+| Phase I, 30 objects | 5.13 | 4.96 | 5.73 ± 0.05 | **4.77** ± 0.05 | −3.8 ± 1.1 % |
+| Phase II, 20,000 objects | 16.50 | 15.94 | 16.60 ± 0.02 | **14.26** ± 0.03 | −10.5 ± 0.2 % |
+| Phase III, 240 objects | 22.22 | 22.02 | 18.06 ± 0.01 | **17.90** ± 0.08 | −18.7 ± 0.4 % |
+| Phase III, 480 objects | 22.42 | 22.78 | 19.46 ± 0.01 | **19.29** ± 0.04 | −14.0 ± 0.2 % |
+| Phase III, 960 objects | 24.65 | 24.52 | 22.06 ± 0.03 | **21.60** ± 0.05 | −11.9 ± 0.2 % |
+| Phase III, 1,920 objects | 27.80 | 27.05 | 26.47 ± 0.04 | **25.64** ± 0.11 | −5.2 ± 0.4 % |
+
+VISTA has 52,770 to 98,625 parameters, the flat LSTM 2.7 to 3.0 million. A decision for the whole team takes VISTA
+0.7 to 2.5 ms on one CPU core.
+
+![Phase II results](results/figures/fig_phase2.png)
+
+*Phase II. Recovery of the catalogue over 12 h, the models trained on 20,000 objects evaluated on up to 60,000, the
+smallest network that recovers the catalogue within 5 h, and the size of the shortlist.*
+
+![Phase III results](results/figures/fig_phase3.png)
+
+*Phase III. Catalogue size, how the radars spend their time, ablations, memory, a catalogue shared late and teammate
+tokens.*
+
+Any number can be checked with `python tools/compare.py REFERENCE RUN ...` on the stored evaluations in
+[results/evals](results/evals). `make tables figures` rewrites every table and figure of the paper from those files.
+
+## Quick start
+
+Linux or WSL2, Python 3.12, gcc.
 
 ```bash
 git clone https://github.com/RocketNeurons/VISTA-SSA.git && cd VISTA-SSA
-
-# 1. Create and activate a virtual environment
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-
-# 2. Install PyTorch FIRST, matching your hardware
-#    GPU (CUDA 12.x toolkit installed):
-pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu126
-#    CPU only:
-# pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
-
-# 3. Fetch the pinned Raylib build dependency (SHA-256 verified before extraction)
-python scripts/fetch_build_dependencies.py
-
-# 4. Install VISTA (compiles the three native environments)
-pip install -e .
+make setup TORCH=cpu       # venv, PyTorch, PufferLib 3.0, Raylib, the two simulators
+make smoke                 # every preset and ablation, under two minutes on one core
+make models                # the trained models of the paper into models/, checksums verified
 ```
 
-**Only needed for `train` / `sweep`** (evaluation works without it): PufferLib's
-PPO kernel must be compiled against *your* installed torch, so rebuild it
-without pip's isolated build environment:
+`make setup` without `TORCH=cpu` installs PyTorch for CUDA 12 and compiles PufferLib's training kernel, which is
+needed to train.
+
+## Evaluate
 
 ```bash
-pip install --force-reinstall --no-deps --no-build-isolation --no-cache-dir pufferlib==3.0.0
+.venv/bin/vista eval phase3_vista --checkpoint models/phase3/vista_1920_seed0.pt \
+    --set env.num_rso=1920 --episodes 4 --output runs/demo
+.venv/bin/vista eval phase3_vista --classical sched --set env.num_rso=1920 --episodes 4 --output runs/demo_sched
 ```
 
-Sanity check:
+Each run writes `episodes.csv` (one row per episode), `trajectory.csv` (uncertainty over time), `final_rso.csv`
+(every object at the end) and `manifest.json` (the full configuration and the checksum of the model). The first
+command takes half a minute and gives the first four rows of
+[results/evals/R1920-vista.episodes.csv](results/evals/R1920-vista.episodes.csv), the second those of
+`SCHEDR-1920.episodes.csv`. [REPRODUCE.md](REPRODUCE.md) says what to expect on another CPU.
+
+`--classical sched` is the scheduler and `--classical rollout` the planner. `--set section.key=value` changes any
+setting of the preset, `vista list` prints the presets and `vista eval -h` the test options. `--render` opens a
+window and draws every object, so use it with small catalogues.
+
+## Train
 
 ```bash
-vista list
+scripts/experiment.sh configs/phase3_vista.ini 0 runs/p3_1920_s0 --set env.num_rso=1920
 ```
 
-### Install troubleshooting
+One call runs the route of every model in the paper for one seed: imitation of the classical teacher, PPO from the
+last imitation model, model choice on the tuning episodes and the held-out evaluation. A Phase III model with 1,920
+objects takes about 1.5 h on one NVIDIA L40S GPU and 14 cores. The hyperparameters of each preset come from sweeps
+(`scripts/sweep.py`, search space in the `[sweep]` section of the preset).
 
-- `ImportError: ... pufferlib/_C ... undefined symbol` when training — the PPO
-  kernel was built against a different torch. Run the `--no-build-isolation`
-  reinstall above.
-- `RuntimeError: The detected CUDA version (X) mismatches ... PyTorch (Y)` —
-  your `nvcc` and torch wheels disagree. Install the torch wheel matching your
-  CUDA major version (`nvcc --version`), e.g. `cu126` for CUDA 12.x.
-- `OSError: CUDA_HOME environment variable is not set` with CPU-only torch —
-  pufferlib saw `nvcc` on your PATH and tried a CUDA build. Either install a
-  CUDA torch wheel, or remove `nvcc` from PATH for the install step.
-- `Run: python scripts/fetch_build_dependencies.py` — step 3 was skipped.
+## Reproduce the paper
 
-## Evaluate the pretrained policies
+[REPRODUCE.md](REPRODUCE.md) gives the evaluation protocol, the training route and the command behind every stored
+run. [ARTIFACTS.md](ARTIFACTS.md) lists the trained models and the result files.
 
 ```bash
-# Headless evaluation, auditable CSV output in runs/eval
-vista eval phase2_vista --episodes 5 --output runs/phase2_vista
-
-# Watch the policy live (neon 3D render; needs a display)
-vista eval phase2_vista --render --output runs/phase2_render
-
-# Deterministic (argmax) instead of stochastic actions
-vista eval phase1_vista --deterministic --output runs/phase1_argmax
+make tables       # results/tables, from results/evals and the presets
+make figures      # results/figures
 ```
 
-Every run writes `trajectory.csv` (uncertainty over time), `final_rso.csv`
-(per-object end state), `episodes.csv` (summary), and a `manifest.json`
-recording the exact config, seed, and checkpoint hash.
+## Repository
 
-### Classical baselines
-
-Compare against the schedulers used in the paper with `--classical`:
-
-```bash
-vista eval phase2_vista --classical greedy --episodes 5 --output runs/greedy
-```
-
-| Method | Rule |
+| Path | Contents |
 |---|---|
-| `random` | random feasible candidate |
-| `oldest` | longest time since last observation |
-| `greedy` / `maxu` | largest summed positional uncertainty |
-| `eig` | largest expected uncertainty reduction (EKF proxy) |
-| `beam` | Beam A*: receding-horizon coordinated beam search over the joint action with a surrogate cost-to-go roll-out |
+| `vista/` | the package: simulators in C (`envs/phase1`, and `envs/phase2` for Phases II and III), policies, scheduler, rollout planner, imitation, evaluation, command line |
+| `configs/` | the six presets and the Phase III ablations, with their sweep spaces |
+| `scripts/` | training route, parallel evaluation, Phase II starting states, sweep driver |
+| `tools/` | comparisons, and the scripts that write the tables and figures |
+| `results/` | every evaluation behind a reported number (`evals/`), the tables and figures made from them |
+| `tests/` | smoke test |
 
-All baselines respect the same feasibility masks (Earth occlusion, range) as
-the learned policies.
+## Versions
 
-## Train and sweep
+- `v2.0`: the revised paper. Every policy is trained by imitation and then PPO and compared with a scheduler and a
+  rollout planner. Phase II has 20,000 objects and angles-only measurements, Phase III has Earth rotation and
+  lighting.
+- `v1.0`: the first submission.
 
-```bash
-# Retrain Phase I from scratch on GPU
-vista train phase1_vista --device cuda
+## Citation and licence
 
-# Fine-tune from the released checkpoint
-vista train phase2_vista --device cuda --checkpoint checkpoints/phase2_vista.pt
+The paper is under review and its reference will be added here. Until then please cite the software with
+[CITATION.cff](CITATION.cff).
 
-# Hyperparameter sweep (Protein) — requires `wandb login`
-pip install -e ".[sweep]"
-vista sweep phase1_vista --wandb --wandb-project vista --max-runs 20
-```
-
-Training uses the `[train]` sections in the selected evaluation preset.
-Original training configurations and their provenance are preserved in
-[provenance/](provenance/) (see the [reproducibility notes](docs/REPRODUCIBILITY.md)). Override configuration
-values from the command line with `--set`:
-
-```bash
-vista train phase2_vista --device cuda --set train.total_timesteps=50_000_000 --set train.learning_rate=0.001
-```
-
-## Create your own scenario
-
-Copy any preset INI and edit the `[env]` section — orbital planes
-(`num_orbits`, `orbit_N_a/e/inc/raan/omega/num_sats`), catalogue
-(`num_rso`, `rso_*` bounds), sensors (`fov_deg`, `max_slew_rate_deg`,
-`max_obs_range`), uncertainty/EKF model, and rewards are all configuration:
-
-```bash
-cp configs/phase2_vista.ini configs/my_scenario.ini   # edit [env] ...
-vista train configs/my_scenario.ini --device cuda
-vista eval  configs/my_scenario.ini --checkpoint experiments/<run>/model_....pt --render --output runs/mine
-```
-
-Keep `env_name` prefixed with the phase whose dynamics you want
-(`phase1_*`, `phase2_*`, `phase3_*`). One-off tweaks don't need a file:
-`--set env.num_rso=5000 --set env.fov_deg=6`.
-
-## Paper data and figures
-
-The CSVs behind the paper figures are in [paper/data](paper/data), and the
-plotting scripts that generated the final figures are in [scripts](scripts):
-
-```bash
-pip install -e ".[plots]"
-python scripts/plot_phase2_performance_scaling_composite.py
-python scripts/plot_phase3_observation_geometry_final.py
-```
-
-Figures are written to `paper/overleaf/Figures/`.
-
-## Repository layout
-
-```
-vista/            Python package: CLI, policies, evaluation, classical baselines
-vista/envs/       Native C environments (phase1/2/3) + PufferLib bindings
-configs/          Frozen evaluation/training INIs (one per preset) + default.ini
-checkpoints/      Pretrained weights + manifest.json (SHA-256, provenance)
-provenance/       Original training-run INIs and source commit hashes
-paper/data/       CSV data behind the paper figures
-scripts/          Figure scripts + build-dependency fetcher
-tests/            Config, checkpoint, and evaluation regression tests
-docs/             Reproducibility notes
-licenses/         Third-party licenses (PufferLib MIT, Raylib zlib)
-```
-
-## Policy implementations
-
-All active presets use `policy_name = VISTA` or `policy_name = LSTM`, with
-`VISTARecurrent` or `LSTMRecurrent` as their recurrent wrapper. Both policies
-use an LSTM core; the comparison baseline is named **LSTM**. Phase I/II
-implementations live in `vista/vista_policy.py`; Phase III implementations
-live in `vista/cooperative_policy.py`. The runtime selects the module by phase.
-
-See the [reproducibility notes](docs/REPRODUCIBILITY.md) and
-[script guide](scripts/README.md).
-
-## Tests
-
-```bash
-pip install -e ".[dev]"
-python -m pytest
-```
-
-## License and citation
-
-Released under the [MIT License](LICENSE). Third-party licenses are in
-[licenses/](licenses). If you use VISTA in your research, please cite it
-([CITATION.cff](CITATION.cff)). The VISTA paper is currently under submission;
-the reference will be added here once available.
+MIT licence. Third-party notices are in [licenses/](licenses).

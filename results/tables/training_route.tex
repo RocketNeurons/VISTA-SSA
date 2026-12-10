@@ -1,0 +1,18 @@
+% written by tools/tables.py (training_route) from results/evals; do not edit by hand
+\begin{table}[!h]
+\centering
+\caption{Phase I training routes: change of the time-averaged mean uncertainty against the scheduler, the imitation teacher, mean and standard deviation over three seeds, in per cent.}
+\label{tab:training-route}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Training route} & \textbf{VISTA} & \textbf{Flat LSTM} \\
+\midrule
+PPO from scratch & $+9.1\pm1.4$ & $+78.0\pm7.4$ \\
+PPO from scratch, $3\times$ steps & $+1.1\pm2.0$ & $+35.7\pm4.7$ \\
+DAgger only & $-0.7\pm0.5$ & $+11.2\pm0.3$ \\
+DAgger, then PPO & $-7.1\pm1.1$ & $+11.7\pm1.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}

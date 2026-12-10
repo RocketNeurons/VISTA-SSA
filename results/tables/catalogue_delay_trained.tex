@@ -1,0 +1,18 @@
+% written by tools/tables.py (catalogue_delay_trained) from results/evals; do not edit by hand
+\begin{table}[!t]
+\centering
+\caption{Phase III, 1,920 objects, policies trained with the catalogue shared every 15~min and evaluated with the interval of the first column. Change of the time-averaged catalogue mean uncertainty against the scheduler that uses its teammates' detection broadcasts, with the same interval, mean and standard deviation over three training seeds.}
+\label{tab:catalogue-delay-trained}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Shared} & \textbf{VISTA} & \textbf{Flat LSTM} & \textbf{No LSTM} & \textbf{VISTA vs flat} \\
+\midrule
+At once & $-6.7\pm0.1$\% & $-3.4\pm0.1$\% & $-5.3\pm0.6$\% & $-3.4\pm0.1$\% \\
+5 min & $-2.9\pm0.5$\% & $-0.3\pm0.2$\% & $-2.6\pm0.1$\% & $-2.6\pm0.5$\% \\
+15 min & $-1.6\pm0.6$\% & $+1.1\pm0.5$\% & $-1.4\pm0.2$\% & $-2.7\pm0.2$\% \\
+1 h & $-1.4\pm0.6$\% & $+1.4\pm0.4$\% & $-1.1\pm0.5$\% & $-2.8\pm0.4$\% \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,30 @@
+% written by tools/tables.py (main_results) from results/evals; do not edit by hand
+\begin{table*}[!t]
+\centering
+\caption{Reference results of the three phases: catalogue mean uncertainty of each method, averaged over the episode and at its end, and the change of the learned policies against the stronger classical method for each measure. Learned policies: mean and standard deviation over three training seeds.}
+\label{tab:main-results}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lllrrrrrrr@{}}
+\toprule
+\textbf{Phase} & \textbf{Sensors} & \textbf{Objects} & & \multicolumn{4}{c}{\textbf{Mean uncertainty (km)}} & \multicolumn{2}{c}{\textbf{Against best classical (\%)}} \\
+\cmidrule(lr){5-8}\cmidrule(l){9-10}
+& & & & Scheduler & Planner & Flat LSTM & VISTA & Flat LSTM & VISTA \\
+\midrule
+I & 1 ground sensor & 30 & Time-avg. & 5.13 & 4.96 & $5.73\pm0.05$ & $\mathbf{4.77}\pm0.05$ & $+15.6\pm1.0$ & $-3.8\pm1.1$ \\
+ &  &  & Final & 0.383 & 0.385 & $0.464\pm0.015$ & $\mathbf{0.342}\pm0.011$ & $+21.3\pm3.8$ & $-10.7\pm2.9$ \\
+\midrule
+II & 12 space telescopes & 20,000 & Time-avg. & 16.50 & 15.94 & $16.60\pm0.02$ & $\mathbf{14.26}\pm0.03$ & $+4.2\pm0.1$ & $-10.5\pm0.2$ \\
+ &  &  & Final & 0.405 & 0.370 & $0.412\pm0.001$ & $\mathbf{0.291}\pm0.004$ & $+11.4\pm0.2$ & $-21.4\pm1.0$ \\
+\midrule
+III & 4 ground sites & 240 & Time-avg. & 22.22 & 22.02 & $18.06\pm0.01$ & $\mathbf{17.90}\pm0.08$ & $-18.0\pm0.1$ & $-18.7\pm0.4$ \\
+ &  &  & Final & 17.05 & 16.98 & $9.26\pm0.01$ & $\mathbf{9.12}\pm0.10$ & $-45.4\pm0.0$ & $-46.3\pm0.6$ \\
+ &  & 480 & Time-avg. & 22.42 & 22.78 & $19.46\pm0.01$ & $\mathbf{19.29}\pm0.04$ & $-13.2\pm0.1$ & $-14.0\pm0.2$ \\
+ &  &  & Final & 17.37 & 18.35 & $11.15\pm0.01$ & $\mathbf{10.96}\pm0.07$ & $-35.8\pm0.1$ & $-36.9\pm0.4$ \\
+ &  & 960 & Time-avg. & 24.65 & 24.52 & $22.06\pm0.03$ & $\mathbf{21.60}\pm0.05$ & $-10.0\pm0.1$ & $-11.9\pm0.2$ \\
+ &  &  & Final & 21.85 & 21.88 & $15.73\pm0.06$ & $\mathbf{15.04}\pm0.09$ & $-28.0\pm0.3$ & $-31.2\pm0.4$ \\
+ &  & 1,920 & Time-avg. & 27.80 & 27.05 & $26.47\pm0.04$ & $\mathbf{25.64}\pm0.11$ & $-2.1\pm0.1$ & $-5.2\pm0.4$ \\
+ &  &  & Final & 28.21 & 26.91 & $25.06\pm0.09$ & $\mathbf{23.74}\pm0.24$ & $-6.8\pm0.3$ & $-11.8\pm0.9$ \\
+\bottomrule
+\end{tabular}
+\end{table*}

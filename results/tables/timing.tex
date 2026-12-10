@@ -1,0 +1,22 @@
+% written by tools/tables.py (timing) from results/timing.csv; do not edit by hand
+\begin{table}[t]
+\centering
+\caption{Time per decision of the whole sensor team in milliseconds, median over the timed steps, one CPU core per method (Intel Xeon 6767P). The simulator step, shown for reference, includes ranking the whole catalogue for the shortlists that every method uses.}
+\label{tab:timing}
+\footnotesize
+\setlength{\tabcolsep}{2.3pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Phase & Sensors & Objects & VISTA & \shortstack[r]{Flat\\LSTM} & Scheduler & Planner & \shortstack[r]{Simulator\\step} \\
+\midrule
+I & 1 & 30 & 0.66 & 0.70 & 0.23 & 9.48 & 0.02 \\
+II & 12 & 20{,}000 & 2.41 & 1.82 & 1.46 & 85 & 18 \\
+II & 12 & 40{,}000 & 2.45 & 1.86 & 1.45 & 85 & 36 \\
+II & 12 & 60{,}000 & 2.43 & 1.85 & 1.47 & 86 & 54 \\
+III & 4 & 240 & 1.04 & 1.14 & 0.43 & 46 & 0.22 \\
+III & 4 & 480 & 1.01 & 1.12 & 0.48 & 40 & 0.34 \\
+III & 4 & 960 & 1.04 & 1.14 & 0.55 & 41 & 0.62 \\
+III & 4 & 1{,}920 & 1.02 & 1.12 & 0.57 & 53 & 1.17 \\
+\bottomrule
+\end{tabular}
+\end{table}

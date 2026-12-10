@@ -1,10 +1,10 @@
-"""Explicit INI loading, without modifying PufferLib's installed config tree."""
+"""Configuration files: configs/default.ini, then the experiment's INI, then command-line overrides."""
 import ast
 import configparser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PRESETS = ('phase1_vista', 'phase1_lstm', 'phase2_vista', 'phase2_lstm', 'phase3_vista')
+PRESETS = ('phase1_vista', 'phase1_lstm', 'phase2_vista', 'phase2_lstm', 'phase3_vista', 'phase3_lstm')
 
 
 def cast(value):
@@ -15,6 +15,7 @@ def cast(value):
 
 
 def load(path, overrides=()):
+    """A config as nested dicts. path: a preset name or an INI file. overrides: 'section.key=value' strings."""
     candidate = Path(path)
     if str(path) in PRESETS:
         candidate = ROOT / 'configs' / f'{path}.ini'
@@ -46,8 +47,10 @@ def load(path, overrides=()):
         if parts[-1] not in dest:
             raise ValueError(f'Unknown configuration key: {key}')
         dest[parts[-1]] = cast(value)
-    for key in ('num_agents', 'rso_top_k', 'action_mode'):
+    for key in ('num_agents', 'rso_top_k'):
         cfg['policy'][key] = cfg['env'][key]
+    if cfg['env'].get('rso_top_k_min'):   # episodes with fewer candidates than slots
+        cfg['policy']['empty_slots'] = True
     cfg['train']['use_rnn'] = cfg['rnn_name'] is not None
     cfg['package'] = 'vista'
     return cfg
@@ -56,6 +59,6 @@ def load(path, overrides=()):
 def phase_of(cfg):
     name = cfg['env_name']
     phase = name.split('_')[0]
-    if phase not in ('phase1', 'phase2', 'phase3'):
-        raise ValueError('Keep env_name as phase1_*, phase2_* or phase3_* in custom INIs.')
+    if phase not in ('phase1', 'phase2'):
+        raise ValueError('env_name must start with phase1_ or phase2_ (the simulator it runs on)')
     return phase

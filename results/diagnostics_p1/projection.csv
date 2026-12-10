@@ -1,0 +1,7 @@
+state,scenario,intrusion
+encoder,id,0.0850
+encoder,catalogue_120,0.0931
+encoder,inclination_150,0.0413
+recurrent,id,0.0525
+recurrent,catalogue_120,0.0625
+recurrent,inclination_150,0.0488

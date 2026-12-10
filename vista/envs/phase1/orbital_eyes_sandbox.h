@@ -1,64 +1,40 @@
 /*
- * Orbital Eyes: Cooperative SSA Sensor Scheduling
+ * Phase I simulator: one ground sensor keeps a small catalogue of LEO objects up to date.
  *
- * Multiple observing satellites must cooperatively track a large population of
- * Resident Space Objects (RSOs) by deciding where to point their sensors in
- * order to minimise global uncertainty.
+ * The sensor sits at a fixed site on a non-rotating Earth and points its telescope at the true position of the
+ * object it selects, slewing at a limited rate. An object inside the field of view, above the horizon and within
+ * range gives a position measurement whose noise grows as the geometric quality (range, off-boresight angle, size)
+ * drops. Every object carries a 6x6 covariance propagated each step under two-body gravity; the reported
+ * uncertainties are its RTN position sigmas. Action k selects candidate slot k (slot k is always object k), action
+ * K holds the current pointing.
  *
- * Action modes:
- *   0 = Discrete (select RSO index from top-K priority set)
- *   1 = Continuous (delta azimuth, delta elevation)
- *
- * Observation layout per agent (flat):
- *   [self(12) | other_agents(N-1)*7 | rso_tokens(K)*17]
+ * Observation of one sensor: [ego (12) | teammates (N-1) x 7 | candidates K x 19].
  */
 
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
-#include <time.h>
 #include "raylib.h"
 #include "raymath.h"
 
-// ─── Profiling infrastructure ───
-#ifdef PROFILE_ENV
-static inline double _prof_now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-#define PROF_START(var) double _prof_##var = _prof_now()
-#define PROF_END(env, var) (env)->prof_##var += _prof_now() - _prof_##var
-#else
-#define PROF_START(var) ((void)0)
-#define PROF_END(env, var) ((void)0)
-#endif
-
-// ─── Constants ───
+// Constants
 #ifndef PI
 #define PI 3.14159265358979323846f
 #endif
 
 #define EARTH_RADIUS_KM  6371.0f
 #define EARTH_MU         398600.4418f  // km^3/s^2
-#define J2_COEFF         1.08263e-3f
 #ifndef DEG2RAD
 #define DEG2RAD          (PI / 180.0f)
 #endif
-#ifndef RAD2DEG
-#define RAD2DEG          (180.0f / PI)
-#endif
 
-// Multi-orbit support
-#define MAX_ORBITS 8
-
-// Observation feature sizes
+// Observation token sizes
 #define SELF_OBS_SIZE     12
 #define OTHER_AGENT_SIZE   7
-#define RSO_TOKEN_SIZE    19  // 17 base + 2 angular direction (delta_az, delta_el)
+#define RSO_TOKEN_SIZE    19
 
-// ─── Utility ───
+// Utility
 static inline float randf(float lo, float hi) {
     return lo + (hi - lo) * (float)rand() / (float)RAND_MAX;
 }
@@ -82,19 +58,8 @@ static inline int clampi(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static inline float vec3_dot(float ax, float ay, float az,
-                             float bx, float by, float bz) {
-    return ax * bx + ay * by + az * bz;
-}
-
 static inline float vec3_len(float x, float y, float z) {
     return sqrtf(x * x + y * y + z * z);
-}
-
-static inline float vec3_dist(float ax, float ay, float az,
-                              float bx, float by, float bz) {
-    float dx = ax - bx, dy = ay - by, dz = az - bz;
-    return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
 static inline void vec3_normalize(float* x, float* y, float* z) {
@@ -112,105 +77,11 @@ static inline void vec3_cross(float ax, float ay, float az,
     *cz = ax * by - ay * bx;
 }
 
-// ─── Kepler equation solver (Newton-Raphson) ───
-// Solve M = E - e*sin(E) for E given mean anomaly M and eccentricity e
-static float solve_kepler(float M, float e) {
-    // Normalize M to [0, 2π)
-    M = fmodf(M, 2.0f * PI);
-    if (M < 0.0f) M += 2.0f * PI;
-
-    float E = M;  // Initial guess
-    for (int iter = 0; iter < 20; iter++) {
-        float dE = (E - e * sinf(E) - M) / (1.0f - e * cosf(E));
-        E -= dE;
-        if (fabsf(dE) < 1e-8f) break;
-    }
-    return E;
-}
-
-// ─── Keplerian orbital elements to ECI position and velocity ───
-// elements: [a(km), e, i(rad), RAAN(rad), omega(rad), M0(rad)]
-// t: time since epoch (seconds)
-// propagation_mode: 0=keplerian, 1=keplerian+J2
-static void orbital_elements_to_eci(
-    float a, float e, float inc, float raan, float omega, float M0,
-    float t, int propagation_mode,
-    float* px, float* py, float* pz,
-    float* vx, float* vy, float* vz)
-{
-    // Mean motion
-    float n = sqrtf(EARTH_MU / (a * a * a));
-
-    // J2 secular perturbations (on RAAN and omega)
-    float raan_dot = 0.0f, omega_dot = 0.0f;
-    if (propagation_mode >= 1) {
-        float p = a * (1.0f - e * e);
-        float cos_i = cosf(inc);
-        float sin_i = sinf(inc);
-        float factor = -1.5f * n * J2_COEFF * (EARTH_RADIUS_KM * EARTH_RADIUS_KM) / (p * p);
-        raan_dot = factor * cos_i;
-        omega_dot = factor * (2.5f * sin_i * sin_i - 2.0f);
-    }
-
-    // Perturbed RAAN and omega
-    float raan_t = raan + raan_dot * t;
-    float omega_t = omega + omega_dot * t;
-
-    // Mean anomaly at time t
-    float M = M0 + n * t;
-
-    // Eccentric anomaly
-    float E = solve_kepler(M, e);
-
-    // True anomaly
-    float cos_E = cosf(E);
-    float sin_E = sinf(E);
-    float nu = atan2f(sqrtf(1.0f - e * e) * sin_E, cos_E - e);
-
-    // Distance
-    float r = a * (1.0f - e * cos_E);
-
-    // Position in orbital plane
-    float x_orb = r * cosf(nu);
-    float y_orb = r * sinf(nu);
-
-    // Velocity in orbital plane
-    float v_factor = sqrtf(EARTH_MU * a) / r;
-    float vx_orb = -v_factor * sin_E;
-    float vy_orb = v_factor * sqrtf(1.0f - e * e) * cos_E;
-
-    // Rotation from orbital plane to ECI
-    float cos_O = cosf(raan_t), sin_O = sinf(raan_t);
-    float cos_w = cosf(omega_t), sin_w = sinf(omega_t);
-    float cos_i = cosf(inc),     sin_i = sinf(inc);
-
-    // Rotation matrix columns (perifocal → ECI)
-    float Px = cos_O * cos_w - sin_O * sin_w * cos_i;
-    float Py = sin_O * cos_w + cos_O * sin_w * cos_i;
-    float Pz = sin_w * sin_i;
-
-    float Qx = -cos_O * sin_w - sin_O * cos_w * cos_i;
-    float Qy = -sin_O * sin_w + cos_O * cos_w * cos_i;
-    float Qz = cos_w * sin_i;
-
-    // ECI position
-    *px = Px * x_orb + Qx * y_orb;
-    *py = Py * x_orb + Qy * y_orb;
-    *pz = Pz * x_orb + Qz * y_orb;
-
-    // ECI velocity
-    *vx = Px * vx_orb + Qx * vy_orb;
-    *vy = Py * vx_orb + Qy * vy_orb;
-    *vz = Pz * vx_orb + Qz * vy_orb;
-}
-
-// ─── Precompute orbital invariants for fast propagation ───
-// Call once per object after setting orbital elements.
+// Orbital invariants, computed once per object at reset
 static inline void precompute_orbital_cache(
-    float a, float e, float inc, int propagation_mode,
+    float a, float e, float inc,
     float* out_n, float* out_sqrt_mu_a, float* out_sqrt_1_e2,
-    float* out_cos_inc, float* out_sin_inc,
-    float* out_raan_dot, float* out_omega_dot)
+    float* out_cos_inc, float* out_sin_inc)
 {
     float n = sqrtf(EARTH_MU / (a * a * a));
     *out_n = n;
@@ -218,20 +89,9 @@ static inline void precompute_orbital_cache(
     *out_sqrt_1_e2 = sqrtf(1.0f - e * e);
     *out_cos_inc = cosf(inc);
     *out_sin_inc = sinf(inc);
-
-    *out_raan_dot = 0.0f;
-    *out_omega_dot = 0.0f;
-    if (propagation_mode >= 1) {
-        float p = a * (1.0f - e * e);
-        float factor = -1.5f * n * J2_COEFF * (EARTH_RADIUS_KM * EARTH_RADIUS_KM) / (p * p);
-        *out_raan_dot = factor * (*out_cos_inc);
-        *out_omega_dot = factor * (2.5f * (*out_sin_inc) * (*out_sin_inc) - 2.0f);
-    }
 }
 
-// ─── Fast Kepler solver for low-eccentricity orbits ───
-// For e < 0.01: 2 Newton iterations are guaranteed to converge to < 1e-12.
-// Falls back to standard iterative solver for higher eccentricities.
+// Kepler's equation by Newton steps: two for e < 0.01, otherwise until converged
 static inline float solve_kepler_fast(float M, float e) {
     // Normalize M to [0, 2π)
     M = fmodf(M, 2.0f * PI);
@@ -254,24 +114,15 @@ static inline float solve_kepler_fast(float M, float e) {
     return E;
 }
 
-// ─── Fast orbital propagation using cached invariants ───
-// Eliminates: sqrt(mu/a³), sqrt(mu*a), sqrt(1-e²), cos(inc), sin(inc),
-//             atan2(nu), cos(nu), sin(nu), and J2 rate recomputation.
+// Keplerian position and velocity at time t from the cached invariants (initial state at reset)
 static inline void propagate_cached(
     float a, float e, float raan, float omega, float M0,
     float t,
-    // Cached invariants:
     float n, float sqrt_mu_a, float sqrt_1_e2,
     float cos_inc, float sin_inc,
-    float raan_dot, float omega_dot,
-    // Output:
     float* px, float* py, float* pz,
     float* vx, float* vy, float* vz)
 {
-    // Perturbed RAAN and omega (raan_dot/omega_dot are 0 if no J2)
-    float raan_t = raan + raan_dot * t;
-    float omega_t = omega + omega_dot * t;
-
     // Mean anomaly at time t
     float M = M0 + n * t;
 
@@ -295,8 +146,8 @@ static inline void propagate_cached(
     float vy_orb =  v_factor * sqrt_1_e2 * cos_E;
 
     // Rotation from orbital plane to ECI
-    float cos_O = cosf(raan_t), sin_O = sinf(raan_t);
-    float cos_w = cosf(omega_t), sin_w = sinf(omega_t);
+    float cos_O = cosf(raan), sin_O = sinf(raan);
+    float cos_w = cosf(omega), sin_w = sinf(omega);
 
     // Rotation matrix columns (perifocal → ECI)
     float Px = cos_O * cos_w - sin_O * sin_w * cos_inc;
@@ -318,11 +169,7 @@ static inline void propagate_cached(
     *vz = Pz * vx_orb + Qz * vy_orb;
 }
 
-// ─── Fast Kepler solver returning cos/sin of the eccentric anomaly ───
-// Same iteration as solve_kepler_fast but reuses the (sin, cos) pair produced
-// by sincosf at each Newton step and returns the values at the converged E,
-// so the caller does not recompute cosf(E)/sinf(E). Numerically equivalent to
-// solve_kepler_fast followed by cosf(E)/sinf(E).
+// Same iteration as solve_kepler_fast with sincosf, returning cos and sin of the eccentric anomaly
 static inline void solve_kepler_fast_sc(float M, float e,
                                         float* out_cosE, float* out_sinE) {
     M = fmodf(M, 2.0f * PI);
@@ -346,7 +193,7 @@ static inline void solve_kepler_fast_sc(float M, float e,
     sincos_f(E, out_sinE, out_cosE);
 }
 
-// Compute the (constant) perifocal→ECI rotation columns for a fixed orbit.
+// Perifocal-to-ECI basis of a fixed orbit
 static inline void precompute_rotation_columns(
     float raan, float omega, float cos_inc, float sin_inc,
     float* Px, float* Py, float* Pz, float* Qx, float* Qy, float* Qz)
@@ -362,13 +209,7 @@ static inline void precompute_rotation_columns(
     *Qz = cos_w * sin_inc;
 }
 
-// ─── Fast propagation with a pre-rotated perifocal→ECI basis ───
-// When RAAN and argument-of-perigee are constant over the episode
-// (propagation_mode == 0, no J2 secular drift), the perifocal→ECI rotation
-// columns (Px,Py,Pz,Qx,Qy,Qz) are episode-invariants computed once at reset.
-// This routine then only solves Kepler and applies the cached basis,
-// eliminating four transcendental evaluations (cos/sin of RAAN and omega) plus
-// the rotation-matrix assembly on every step.
+// Per-step propagation: RAAN and argument of perigee are constant, so the perifocal-to-ECI basis is cached
 static inline void propagate_cached_rot(
     float a, float e, float M0, float t,
     float n, float sqrt_mu_a, float sqrt_1_e2,
@@ -397,91 +238,39 @@ static inline void propagate_cached_rot(
     *vz = Pz * vx_orb + Qz * vy_orb;
 }
 
-// ─── Orbit configuration ───
-typedef struct {
-    float a;          // semi-major axis (km)
-    float e;          // eccentricity
-    float inc;        // inclination (degrees — converted to radians in c_reset)
-    float raan;       // RAAN (degrees)
-    float omega;      // argument of perigee (degrees)
-    int num_sats;     // number of satellites in this orbit
-} OrbitConfig;
-
-// ─── Per-satellite agent ───
+// Ground sensor
 typedef struct {
     float pos[3];           // ECI position (km)
-    float vel[3];           // ECI velocity (km/s)
-    float sensor_dir[3];    // unit vector, current pointing direction
-    float prev_sensor_dir[3]; // sensor_dir before this step's action
+    float vel[3];           // ECI velocity (km/s), zero at a fixed site
+    float sensor_dir[3];    // unit boresight
     float fov;              // half-cone angle (radians)
     float max_slew_rate;    // rad/s
-    int last_action;        // discrete: global RSO index of selected target
-    int last_action_idx;    // discrete: RSO slot 0 to K-1, hold action K
-    float last_delta[2];    // continuous: last delta az/el
-    int observed_any;       // 1 if this agent observed at least one RSO last step
-    int orbit_id;           // which orbit this satellite belongs to
-    // Orbital elements
-    float oe_a, oe_e, oe_inc, oe_raan, oe_omega, oe_M0;
-    // Cached orbital invariants (computed once in c_reset)
-    float oe_n;              // mean motion sqrt(mu/a³)
-    float oe_sqrt_mu_a;      // sqrt(mu*a)  for velocity
-    float oe_sqrt_1_e2;      // sqrt(1 - e²)
-    float oe_cos_inc, oe_sin_inc;
-    float oe_raan_dot, oe_omega_dot;  // J2 secular rates (0 if mode 0)
-    // Cached perifocal→ECI rotation columns (valid when RAAN/omega constant,
-    // i.e. propagation_mode == 0); computed once in c_reset.
-    float oe_Px, oe_Py, oe_Pz, oe_Qx, oe_Qy, oe_Qz;
+    int last_action;        // object selected at the last step, -1 when holding
+    int last_action_idx;    // slot of the last action, K for hold
+    int observed_any;       // 1 if this sensor measured an object at the last step
 } Satellite;
 
-// ─── Per-RSO tracked object ───
-//
-// Uncertainty scheme:
-//   Modes 0/1 are visibility-gated and lazy: u_r, u_t, u_n, sigma_vel are
-//   anchors set at the last observation event or reset. The current value is
-//   reconstructed by surrogate_u_*_now from anchor + age.
-//   Mode 2 keeps those fields current every step from the propagated EKF
-//   covariance; age remains time since last observation for policy/logs.
-//
-//   On a step where the RSO IS observed: catch up current value, apply
-//   reduction, save back as new anchor, age = 0.
-//   On a step where the RSO is NOT observed: only `age += dt`.
-//
-//   `u_anchor_sum = u_r + u_t + u_n` is cached so consumers that need the
-//   summed RTN anchor (priority / reward) avoid 2 adds per read.
+// Catalogue object. u_r, u_t, u_n and sigma_vel are the RTN sigmas of the covariance P, refreshed every step.
 typedef struct {
     float pos[3];           // ECI position (km)
     float vel[3];           // ECI velocity (km/s)
-    float u_r, u_t, u_n;   // RTN uncertainty ANCHORS (value at last obs)
-    float sigma_vel;        // velocity uncertainty ANCHOR (value at last obs)
-    float u_anchor_sum;     // cached u_r + u_t + u_n (recomputed on obs)
-    float age;              // time since last observation (seconds)
-    float size;             // object cross-section (affects obs quality)
-    float priority;         // computed priority score (cached)
-    int num_agents_observing; // how many agents currently pointing at this RSO
-    // ─ EKF state (only used when env->uncertainty_mode == 1) ─
-    // 6x6 ECI covariance for [r, v] stored row-major (fp32, 144 B/RSO).
-    // Updated only on observation events; between obs the surrogate helpers
-    // provide the current value from the u_*/sigma_vel anchors + age.
-    float P[36];
-    // 0 at episode reset; set to 1 after the FIRST real observation this episode.
-    // Used to separate the "catalog prior gap" (age_init, large P, measurement
-    // dominates → skip propagation) from intra-episode gaps (small post-update P
-    // → safe to substep-propagate).
-    unsigned char ekf_anchor_fresh;
-    // Orbital elements
+    float u_r, u_t, u_n;    // RTN position sigmas (km)
+    float sigma_vel;        // velocity sigma (km/s)
+    float u_sum;            // u_r + u_t + u_n
+    float age;              // time since the last measurement (s)
+    float size;             // cross-section (m), enters the measurement quality
+    int num_agents_observing; // sensors that measured it at the last step
+    float P[36];            // 6x6 ECI covariance of [r, v], row-major
+    // Orbital elements and invariants
     float oe_a, oe_e, oe_inc, oe_raan, oe_omega, oe_M0;
-    // Cached orbital invariants (computed once in c_reset)
-    float oe_n;              // mean motion sqrt(mu/a³)
-    float oe_sqrt_mu_a;      // sqrt(mu*a)  for velocity
-    float oe_sqrt_1_e2;      // sqrt(1 - e²)
+    float oe_n;              // mean motion sqrt(mu/a^3)
+    float oe_sqrt_mu_a;      // sqrt(mu*a)
+    float oe_sqrt_1_e2;      // sqrt(1 - e^2)
     float oe_cos_inc, oe_sin_inc;
-    float oe_raan_dot, oe_omega_dot;  // J2 secular rates (0 if mode 0)
-    // Cached perifocal→ECI rotation columns (valid when RAAN/omega constant,
-    // i.e. propagation_mode == 0); computed once in c_reset.
-    float oe_Px, oe_Py, oe_Pz, oe_Qx, oe_Qy, oe_Qz;
+    float oe_Px, oe_Py, oe_Pz, oe_Qx, oe_Qy, oe_Qz;   // perifocal-to-ECI basis
 } RSO;
 
-// ─── Episode logging (all floats, last field must be n) ───
+// Episode log (all floats, last field must be n)
 typedef struct {
     float episode_return;
     float episode_length;
@@ -500,10 +289,11 @@ typedef struct {
     float initial_max_uncertainty;
     float initial_fraction_above_threshold;
     float initial_catalogue_badness;
+    float time_avg_uncertainty;  // catalogue mean U averaged over the episode
     float n;
 } Log;
 
-// ─── Rendering client ───
+// Rendering client
 typedef struct {
     Camera3D camera;
     float cam_yaw;
@@ -511,72 +301,38 @@ typedef struct {
     float cam_dist;
 } Client;
 
-// ─── Main environment struct ───
 typedef struct {
-    Log log;                    // REQUIRED: must be first
-    float* observations;        // REQUIRED
-    int* actions;               // REQUIRED (int for discrete mode)
-    float* rewards;             // REQUIRED
-    unsigned char* terminals;   // REQUIRED
+    Log log;                    // must be first
+    float* observations;
+    int* actions;
+    float* rewards;
+    unsigned char* terminals;
 
-    // Entities
     Satellite* satellites;
     RSO* rsos;
 
-    // Per-agent tracking: steps_since_observed[agent * num_rso + rso] = step count
-    int* steps_since_observed;
+    int* steps_since_observed;  // [agent * num_rso + rso], -1 = never
+    int* top_k_indices;         // [agent * rso_top_k + k] = object behind slot k, -1 = empty
+    float* sort_buffer;         // scratch for the tail terms, num_rso
+    int* reachable_flags;       // per object: not blocked by the Earth and within range (reused per sensor)
+    float* shortlist_score;     // per object: expected gain per unit time of the shortlist (reused per sensor)
+    float* reduction_buffer;    // [num_rso * 3]: alpha_{r,t,n} * quality summed over the sensors
 
-    // Top-K index mapping: top_k_indices[agent * rso_top_k + k] = global RSO index
-    int* top_k_indices;
-
-    // Priority scratch buffer for sorting (avoids per-step allocation)
-    int* priority_sort_indices;
-    float* priority_sort_values;
-
-    // Top-K selection output buffers (size rso_top_k each)
-    int* topk_out_indices;
-    float* topk_out_values;
-
-    // Pre-computed agent-independent base priority per RSO
-    float* base_priority;
-
-    // Per-RSO reachability flag (reused per agent, size num_rso)
-    int* reachable_flags;
-
-    // Reduction accumulator: uncertainty reduction per RSO per axis
-    float* reduction_buffer;  // [num_rso * 4] — r, t, n, vel
-
-    // External-target override (benchmark only). When external_target_active!=0
-    // the discrete-action branch slews each agent toward external_targets[a]
-    // (a global RSO index, or <0 = no-op) instead of decoding the top-K action.
-    // This grants classical baselines reachable-set access. It is NEVER enabled
-    // for the neural-network policy, which always commands via the top-K head.
-    int* external_targets;       // [num_agents]
-    int external_target_active;  // 0 = normal top-K decode, 1 = override
-
-    // Config: core
+    // Core
     int num_agents;
     int num_rso;
     int max_steps;
     float dt;
-    int action_mode;        // 0=discrete, 1=continuous
     int rso_top_k;
-    int propagation_mode;   // 0=keplerian, 1=keplerian+J2
-    int fixed_rso_slots;    // 1 = token/action slot k always maps to global RSO k
-    int ground_sensor;      // 1 = agents are fixed ground sensors, not orbiting sats
     float ground_lat_deg;
     float ground_lon_deg;
     float ground_alt_km;
 
-    // Config: sensor
-    float fov_deg;          // sensor FOV half-angle (degrees)
-    float max_slew_rate_deg; // max slew rate (deg/s)
+    // Sensor
+    float fov_deg;          // FOV half-angle (degrees)
+    float max_slew_rate_deg; // deg/s
 
-    // Config: satellite orbits (multi-orbit constellation)
-    int num_orbits;
-    OrbitConfig orbits[MAX_ORBITS];
-
-    // Config: RSO population orbital element bounds
+    // Object population bounds
     float rso_a_min, rso_a_max;
     float rso_e_min, rso_e_max;
     float rso_inc_min, rso_inc_max;
@@ -584,95 +340,47 @@ typedef struct {
     float rso_omega_min, rso_omega_max;
     float rso_size_min, rso_size_max;
 
-    // Config: uncertainty model (LEO optical SSA regime)
-    //   growth_a_{r,t,n} : base position uncertainty growth rate (km/s)
-    //   growth_b_{r,t,n} : age-dependent growth acceleration  (km/s²)
-    //   k_v              : velocity uncertainty growth rate    (km/s per second)
-    //   alpha_{r,t,n}    : position reduction per obs * quality (km)
-    //   alpha_vel        : velocity reduction per obs * quality (km/s)
-    //   u_min_{r,t,n}    : position uncertainty floor          (km)
-    //   vel_u_min        : velocity uncertainty floor          (km/s)
-    int growth_mode;        // 0=age, 1=age_velocity
-    float growth_a_r, growth_a_t, growth_a_n;
-    float growth_b_r, growth_b_t, growth_b_n;
-    float k_v;              // velocity uncertainty growth rate (km/s²)
-    int reduction_mode;     // 0=additive, 1=multiplicative
-    float alpha_r, alpha_t, alpha_n;   // observation reduction (km)
-    float alpha_vel;        // velocity uncertainty reduction (km/s)
-    float u_min_r, u_min_t, u_min_n;  // uncertainty floors (km)
-    float vel_u_min;                   // velocity uncertainty floor (km/s)
+    // Uncertainty: growth of the initial catalogue sigmas over their initial age, measurement weights and floors
+    float growth_a_r, growth_a_t, growth_a_n;   // km/s
+    float growth_b_r, growth_b_t, growth_b_n;   // km/s^2
+    float alpha_r, alpha_t, alpha_n;            // reduction weights, alpha_r also sets the effective quality
+    float u_min_r, u_min_t, u_min_n;            // km
+    float vel_u_min;                            // km/s
+    float ekf_sigma_a;      // process-noise acceleration std (km/s^2)
+    float ekf_meas_sigma;   // position measurement std at quality 1 (km)
+    float ekf_sigma_max;    // cap on each RTN position sigma (km, 1e-3 of it on velocity); 0 = none
 
-    // Config: uncertainty backend (Step 2: hybrid EKF + surrogate)
-    //   uncertainty_mode = 0 : surrogate only (closed-form anchor + additive/
-    //                          multiplicative reduction; cheapest, no EKF).
-    //   uncertainty_mode = 1 : EKF + surrogate hybrid. On each observation
-    //                          event we propagate the per-RSO 6x6 ECI
-    //                          covariance via Phi = expm(F*dt) (two-body F,
-    //                          scaled-and-squared truncated Taylor), apply
-    //                          a Joseph-form position-only measurement
-    //                          update with R = ekf_meas_sigma^2 / q_eff^2,
-    //                          then sync the surrogate anchors from
-    //                          sqrt(diag(P_rtn)). Between obs events the
-    //                          surrogate carries forward as in mode 0.
-    int uncertainty_mode;
-    float ekf_sigma_a;      // continuous-time accel process-noise std (km/s²)
-    float ekf_meas_sigma;   // position measurement std at q_eff=1 (km)
-    // Numerical safety for the event-driven covariance propagation:
-    //   ekf_max_substep_dt : cap (s) on the dt of a single expm(F*dt) +
-    //                        Phi·P·Phiᵀ propagation. Long observation gaps are
-    //                        split into ceil(gap / cap) equal sub-steps so the
-    //                        scaled-and-squared fp32 Taylor expm stays inside its
-    //                        validated ‖F·dt‖≲3 range and the propagated
-    //                        covariance does not blow up numerically. 0 = single
-    //                        jump (legacy behaviour, unsafe over multi-orbit gaps).
-    //   ekf_sigma_max      : optional hard clamp (km) on each propagated RTN
-    //                        position sigma (and 1e3× on velocity sigma) to bound
-    //                        worst-case spikes. 0 = disabled.
-    float ekf_max_substep_dt;
-    float ekf_sigma_max;
+    // Initial catalogue, each object sampled uniformly in [min, max]
+    float u_init_r, u_init_t, u_init_n;
+    float u_init_r_max, u_init_t_max, u_init_n_max;
+    float sigma_vel_init, sigma_vel_init_max;
+    float age_init, age_init_max;
 
-    // Config: initial uncertainty (km, km/s, s)
-    // Each RSO's initial state is sampled uniformly in [min, max].
-    // Set max == min (or max = 0) to keep the fixed legacy behaviour.
-    float u_init_r, u_init_t, u_init_n;       // position uncertainty min (km)
-    float u_init_r_max, u_init_t_max, u_init_n_max; // position uncertainty max (km)
-    float sigma_vel_init, sigma_vel_init_max;  // velocity uncertainty range (km/s)
-    float age_init, age_init_max;              // time-since-last-obs range (s)
-
-    // Config: observation quality
-    int quality_mode;       // 0=simple (binary), 1=geometric
+    // Measurement quality: weighted range, off-boresight and size factors
     float quality_dist_weight;
     float quality_angle_weight;
     float quality_size_weight;
     float max_obs_range;    // km
 
-    // Config: masking
     int enable_earth_mask;
     int enable_range_mask;
-    int enable_fov_obs;     // 0=discrete observes only selected RSO, 1=all RSOs in FOV
+    int shortlist;          // 0 = candidate slot k is object k (training); 1 = the K reachable objects with the largest
+                            // expected gain per unit time, best first (zero-shot tests with more than K objects)
 
-    // Config: reward
-    int reward_mode;        // 0=delta_J, 1=mean level, 2=risk potential, 3=risk level+potential, 4=tail-sensitive risk, 5=precision-target
-    float alpha_u;
-    float alpha_v;
-    float alpha_local;
-    float alpha_ctrl;       // control cost: penalty per unit of slew
-    float reward_scale;     // divisor for r_direct; 0 = auto-compute from problem size
-    float reward_baseline;  // per-step growth cost to add before scaling; 0 = auto
-    float reward_u_ref;     // fixed reference mean uncertainty for level reward; 0 = initial mean
-    float reward_u_target;  // uncertainty scale used by reward_mode=4
-    float reward_mean_target; // target mean uncertainty for reward_mode=5
-    float reward_tail_target; // target top-tail uncertainty for reward_mode=5
-    float reward_max_target;  // target maximum uncertainty for reward_mode=5
-    float reward_fine_max_start; // max-U bonus onset (km)
-    float reward_fine_max_target; // transition center for fine max-U shaping
-    float reward_fine_max_temperature; // smooth transition width (km)
-    float reward_fine_max_weight; // additive fine-regime shaping weight
-    float reward_fine_bonus_scale; // bounded per-step fine max-U bonus
-    float reward_fine_mean_start; // mean-U bonus onset (km)
-    float reward_fine_mean_bonus_scale; // bounded per-step fine mean-U bonus
-    float reward_clip_min;  // lower clamp for per-step r_direct. 0 = disabled.
-    float reward_clip_max;  // upper clamp for per-step r_direct. 0 = disabled.
+    // Reward: change and level of a tail-aware catalogue badness, plus bounded bonuses for low max and mean U
+    float reward_u_ref;     // reference mean U for the log; 0 = initial mean
+    float reward_mean_target;
+    float reward_tail_target;
+    float reward_max_target;
+    float reward_fine_max_start;
+    float reward_fine_max_target;
+    float reward_fine_max_temperature;
+    float reward_fine_max_weight;
+    float reward_fine_bonus_scale;
+    float reward_fine_mean_start;
+    float reward_fine_mean_bonus_scale;
+    float reward_clip_min;  // 0 = no clip
+    float reward_clip_max;  // 0 = no clip
     float reward_mean_weight;
     float reward_tail_weight;
     float reward_max_weight;
@@ -680,26 +388,18 @@ typedef struct {
     float reward_tail_frac;
     float reward_delta_scale;
     float reward_level_scale;
-    float reward_terminal_bonus;
     float uncertainty_threshold;
-    float team_spirit;
 
-    // Scratch values populated by compute_precision_badness so the optional
-    // fine-regime bonuses do not rescan the full RSO catalogue.
+    // Filled by compute_precision_badness for the bonuses
     float precision_mean_uncertainty;
     float precision_max_uncertainty;
 
-    // Config: priority weights (for top-K selection)
-    float priority_alpha;   // uncertainty weight
-    float priority_beta;    // age weight
-    float priority_gamma;   // visibility quality weight
-
-    // Config: normalization
-    float obs_dist_norm;    // normalization factor for distances in observations (km)
-    float obs_vel_norm;     // normalization factor for velocities
-    float obs_age_norm;     // normalization factor for age
-    float obs_u_norm;       // normalization factor for uncertainty values
-    float obs_u_vel_norm;   // normalization factor for velocity uncertainty (km/s)
+    // Observation normalisation
+    float obs_dist_norm;
+    float obs_vel_norm;
+    float obs_age_norm;
+    float obs_u_norm;
+    float obs_u_vel_norm;
 
     // Derived
     int obs_size;
@@ -709,98 +409,27 @@ typedef struct {
 
     // State
     int tick;
-    float epoch_time;       // current simulation time (seconds since epoch)
-    float J_prev;           // previous population objective value
-    float U_ref;            // reference mean uncertainty for level-based reward
+    double u_mean_accum;    // sum over steps of the catalogue mean U
+    float epoch_time;       // seconds since the episode start
+    float U_ref;
     float episode_return_accum;       // current episode return, not cleared by vec_log
-    float total_observations_accum;   // current episode observations, not cleared by vec_log
-    float badness_prev;              // previous risk-aware catalogue badness
-    float badness_initial;           // initial risk-aware catalogue badness
+    float total_observations_accum;   // current episode measurements, not cleared by vec_log
+    float badness_prev;
+    float badness_initial;
     float initial_mean_uncertainty;
     float initial_max_uncertainty;
     float initial_fraction_above_threshold;
 
     // Rendering
     Client* client;
-    float render_scale;     // km to render units conversion
-    float render_rso_scale; // RSO visual size multiplier (1.0 = default)
-    int render_fps;         // target FPS for rendering (adjustable at runtime with +/-)
-
-    // Profiling accumulators (only active when compiled with -DPROFILE_ENV)
-    double prof_propagation;      // orbital propagation (sat + RSO)
-    double prof_actions;          // action processing / sensor slew
-    double prof_observation_det;  // observation determination (FOV/visibility checks)
-    double prof_uncertainty;      // uncertainty growth + reduction
-    double prof_reward;           // reward computation
-    double prof_build_obs;        // compute_observations (priority sort + obs assembly)
-    double prof_total_step;       // total c_step time
-    int    prof_step_count;       // number of steps profiled
+    float render_rso_scale; // object marker size multiplier
+    int render_fps;         // adjustable at runtime with +/-
 } OrbitalEyesSandbox;
 
-// ─── Surrogate uncertainty: lazy current-value helpers ─────────────────────
-// All math lives here so swapping the surrogate (or splitting short/long-Δt
-// regimes for the EKF in step 2) only touches these functions.
-//
-// Closed form for the current per-axis position uncertainty given the anchor:
-//     u_now = u_anchor + a*age + 0.5*b*age^2
-// where (a, b) = (growth_a_*, growth_b_*).
-// Velocity uncertainty is linear in age: sigma_vel_now = anchor + k_v*age.
-// In uncertainty_mode=2 the EKF predictor refreshes these values every step,
-// so the helpers return the already-current covariance-derived sigmas.
-static inline float surrogate_u_r_now(const RSO* r, const OrbitalEyesSandbox* env) {
-    if (env->uncertainty_mode == 2) return r->u_r;
-    float age = r->age;
-    return r->u_r + (env->growth_a_r + 0.5f * env->growth_b_r * age) * age;
-}
-static inline float surrogate_u_t_now(const RSO* r, const OrbitalEyesSandbox* env) {
-    if (env->uncertainty_mode == 2) return r->u_t;
-    float age = r->age;
-    return r->u_t + (env->growth_a_t + 0.5f * env->growth_b_t * age) * age;
-}
-static inline float surrogate_u_n_now(const RSO* r, const OrbitalEyesSandbox* env) {
-    if (env->uncertainty_mode == 2) return r->u_n;
-    float age = r->age;
-    return r->u_n + (env->growth_a_n + 0.5f * env->growth_b_n * age) * age;
-}
-static inline float surrogate_sigma_vel_now(const RSO* r, const OrbitalEyesSandbox* env) {
-    if (env->uncertainty_mode == 2) return r->sigma_vel;
-    if (env->growth_mode >= 1) {
-        return r->sigma_vel + env->k_v * r->age;
-    }
-    return r->sigma_vel;
-}
-// Sum form used by priority / reward / log aggregates. Uses cached u_anchor_sum
-// so the per-axis anchors are not summed every call.
-static inline float surrogate_u_sum_now(const RSO* r, const OrbitalEyesSandbox* env) {
-    if (env->uncertainty_mode == 2) return r->u_anchor_sum;
-    float age = r->age;
-    float linear = (env->growth_a_r + env->growth_a_t + env->growth_a_n) * age;
-    float quad   = 0.5f * (env->growth_b_r + env->growth_b_t + env->growth_b_n)
-                   * age * age;
-    return r->u_anchor_sum + linear + quad;
-}
-
-// ─── EKF helpers (Step 2: hybrid EKF + surrogate) ─────────────────────────
-//
-// Mathematical model (same EKF used in resources/orbital_eyes scripts):
-//   x = [r_eci, v_eci]  (6-state, but we run covariance-only)
-//   F = df/dx with f = two-body acceleration
-//   Phi = expm(F * dt)  via scaled-and-squared truncated Taylor (fp32)
-//   Q_d = discrete white-noise acceleration model
-//          [dt^3/3 I3, dt^2/2 I3;  dt^2/2 I3, dt I3] * sigma_a^2
-//   Measurement: position-only, H = [I3 | 0],  R = sigma_meas^2 * I3
-//   Update: Joseph form.
-//
-// Efficiency tricks:
-//   * Event-driven: P only touched on observation events (visibility edges).
-//     Between obs the cheap surrogate provides the current uncertainty.
-//   * fp32 throughout.
-//   * 3x3 closed-form S^-1 for the position-only update (no full 6x6 solve).
-//   * Scaled-and-squared Taylor for expm (no LAPACK dependency, ~5k flops).
-//   * uncertainty_mode=2 uses a fixed-dt order-2 transition specialized to
-//     F=[0 I; G 0], avoiding expm for per-step catalogue-wide prediction.
-//   * Aggregate multiple observers into one effective measurement
-//     (sigma_meas = ekf_meas_sigma / q_eff).
+// Covariance filter. State [r, v] in ECI, two-body dynamics, white-noise acceleration process noise
+// Q = sigma_a^2 [dt^3/3 I, dt^2/2 I; dt^2/2 I, dt I]. Every step the whole catalogue is predicted with a fixed-dt
+// second-order transition; a measured object then gets a Joseph-form position update with
+// sigma = ekf_meas_sigma / quality. Float32 throughout.
 
 static inline void mat6_zero(float A[36]) { memset(A, 0, 36 * sizeof(float)); }
 static inline void mat6_identity(float A[36]) {
@@ -840,8 +469,7 @@ static inline void mat6_symmetrize(float A[36]) {
     }
 }
 
-// F = df/dx for two-body dynamics at ECI position r.
-// F = [0 I; dA/dr 0]  with  dA_i/dr_j = -mu/|r|^3 δ_ij + 3 mu r_i r_j / |r|^5.
+// Gravity gradient G = d(a)/dr of two-body gravity: G_ij = -mu/|r|^3 delta_ij + 3 mu r_i r_j / |r|^5
 static inline void ekf_gravity_gradient(const float r[3], float G[9]) {
     float x = r[0], y = r[1], z = r[2];
     float rn2 = x * x + y * y + z * z;
@@ -863,76 +491,6 @@ static inline void ekf_gravity_gradient(const float r[3], float G[9]) {
     G[6] =       kk * z * x;
     G[7] =       kk * z * y;
     G[8] = -k + kk * z * z;
-}
-
-static inline void ekf_dynamics_jacobian(const float r[3], float F[36]) {
-    mat6_zero(F);
-    F[0 * 6 + 3] = 1.0f;
-    F[1 * 6 + 4] = 1.0f;
-    F[2 * 6 + 5] = 1.0f;
-    float G[9];
-    ekf_gravity_gradient(r, G);
-    F[3 * 6 + 0] = G[0]; F[3 * 6 + 1] = G[1]; F[3 * 6 + 2] = G[2];
-    F[4 * 6 + 0] = G[3]; F[4 * 6 + 1] = G[4]; F[4 * 6 + 2] = G[5];
-    F[5 * 6 + 0] = G[6]; F[5 * 6 + 1] = G[7]; F[5 * 6 + 2] = G[8];
-}
-
-// Phi = expm(F * dt) via scaled-and-squared 6-term Taylor.
-// Robust for ||F dt||_inf up to ~3 (dt up to a few thousand s at LEO).
-static inline void ekf_state_transition(const float F[36], float dt, float Phi[36]) {
-    float A[36];
-    for (int i = 0; i < 36; i++) A[i] = F[i] * dt;
-    float norm = 0.0f;
-    for (int i = 0; i < 6; i++) {
-        float row_sum = 0.0f;
-        for (int j = 0; j < 6; j++) row_sum += fabsf(A[i * 6 + j]);
-        if (row_sum > norm) norm = row_sum;
-    }
-    int s = 0;
-    while (norm > 0.5f && s < 10) { norm *= 0.5f; s++; }
-    if (s > 0) {
-        float scale = 1.0f / (float)(1 << s);
-        for (int i = 0; i < 36; i++) A[i] *= scale;
-    }
-    float result[36], A2[36], A3[36], A4[36], A5[36], A6[36], tmp[36];
-    mat6_identity(result);
-    for (int i = 0; i < 36; i++) result[i] += A[i];
-    mat6_mul(A, A, A2);
-    for (int i = 0; i < 36; i++) result[i] += 0.5f * A2[i];
-    mat6_mul(A2, A, A3);
-    for (int i = 0; i < 36; i++) result[i] += (1.0f / 6.0f) * A3[i];
-    mat6_mul(A2, A2, A4);
-    for (int i = 0; i < 36; i++) result[i] += (1.0f / 24.0f) * A4[i];
-    mat6_mul(A4, A, A5);
-    for (int i = 0; i < 36; i++) result[i] += (1.0f / 120.0f) * A5[i];
-    mat6_mul(A4, A2, A6);
-    for (int i = 0; i < 36; i++) result[i] += (1.0f / 720.0f) * A6[i];
-    for (int k = 0; k < s; k++) {
-        mat6_mul(result, result, tmp);
-        mat6_copy(tmp, result);
-    }
-    mat6_copy(result, Phi);
-}
-
-// In place: P <- Phi P Phi^T + Q_d  (discrete white-noise accel)
-static inline void ekf_propagate_P(float P[36], const float Phi[36],
-                                   float sigma_a, float dt) {
-    float PhiP[36], newP[36];
-    mat6_mul(Phi, P, PhiP);
-    mat6_mul_bt(PhiP, Phi, newP);
-    float sa2 = sigma_a * sigma_a;
-    float dt2 = dt * dt;
-    float q_rr = sa2 * dt2 * dt / 3.0f;
-    float q_rv = sa2 * dt2 * 0.5f;
-    float q_vv = sa2 * dt;
-    for (int i = 0; i < 3; i++) {
-        newP[i * 6 + i]             += q_rr;
-        newP[(i + 3) * 6 + (i + 3)] += q_vv;
-        newP[i * 6 + (i + 3)]       += q_rv;
-        newP[(i + 3) * 6 + i]       += q_rv;
-    }
-    mat6_copy(newP, P);
-    mat6_symmetrize(P);
 }
 
 // Joseph-form covariance update for position-only measurement.
@@ -986,7 +544,7 @@ static inline void ekf_update_position(float P[36], float sigma_meas) {
     mat6_symmetrize(P);
 }
 
-// Extract RTN-frame 1-sigma position uncertainty from ECI covariance and state.
+// RTN position sigmas and the mean velocity sigma of an ECI covariance
 static inline void ekf_rtn_sigmas(const float P[36], const float r[3], const float v[3],
                                   float* sig_r, float* sig_t, float* sig_n,
                                   float* sig_v) {
@@ -1018,9 +576,7 @@ static inline void ekf_rtn_sigmas(const float P[36], const float r[3], const flo
     *sig_v = sqrtf(fmaxf(0.0f, vv));
 }
 
-// Initialize P from RTN-diagonal anchors at reset:
-//   P_rr_eci = T^T diag(u_r^2, u_t^2, u_n^2) T
-//   P_vv_eci = sigma_v^2 * I_3,  cross blocks zero.
+// P from RTN sigmas: P_rr = T^T diag(u_r^2, u_t^2, u_n^2) T, P_vv = sigma_v^2 I, no cross terms
 static inline void ekf_init_P(float P[36], const float r[3], const float v[3],
                               float ur, float ut, float un, float sv) {
     mat6_zero(P);
@@ -1093,10 +649,8 @@ static inline void mat3_symmetrize(float A[9]) {
     A[5] = A[7] = s12;
 }
 
-// Fixed-dt catalogue predictor for uncertainty_mode=2.
-// Uses Phi ~= [I + 0.5 G dt^2, I dt; G dt, I + 0.5 G dt^2]
-// with G=d(a_gravity)/dr. This keeps the 3-hour dt=5s covariance drift close
-// to the full EKF reference while avoiding per-RSO matrix exponentials.
+// One fixed-dt prediction with the second-order transition Phi ~= [I + 0.5 G dt^2, I dt; G dt, I + 0.5 G dt^2],
+// close to the matrix exponential over a 3-hour episode at dt = 5 s and much cheaper
 static inline void ekf_predict_fixed_dt_order2(float P[36], const float r[3],
                                                float sigma_a, float dt) {
     float G[9];
@@ -1173,6 +727,7 @@ static inline void ekf_predict_fixed_dt_order2(float P[36], const float r[3],
     }
 }
 
+// RTN sigmas of an object from its covariance, with floors and the optional cap
 static inline void ekf_sync_rso_uncertainty(RSO* r, const OrbitalEyesSandbox* env) {
     float sig_r, sig_t, sig_n, sig_v;
     ekf_rtn_sigmas(r->P, r->pos, r->vel, &sig_r, &sig_t, &sig_n, &sig_v);
@@ -1196,9 +751,9 @@ static inline void ekf_sync_rso_uncertainty(RSO* r, const OrbitalEyesSandbox* en
     r->u_t = fmaxf(env->u_min_t, sig_t);
     r->u_n = fmaxf(env->u_min_n, sig_n);
     r->sigma_vel = fmaxf(env->vel_u_min, sig_v);
-    r->u_anchor_sum = r->u_r + r->u_t + r->u_n;
+    r->u_sum = r->u_r + r->u_t + r->u_n;
 
-    // Keep the internal covariance consistent with the capped/logged state.
+    // keep the covariance consistent with the capped sigmas
     if (rebuild_P) {
         ekf_init_P(r->P, r->pos, r->vel,
                    r->u_r, r->u_t, r->u_n, r->sigma_vel);
@@ -1210,47 +765,25 @@ static int calc_obs_size(int num_agents, int rso_top_k) {
            + RSO_TOKEN_SIZE * rso_top_k;
 }
 
-// ─── Init (allocate sub-arrays) ───
+// Allocation, after the configuration is read
 void init(OrbitalEyesSandbox* env) {
     env->satellites = (Satellite*)calloc(env->num_agents, sizeof(Satellite));
     env->rsos = (RSO*)calloc(env->num_rso, sizeof(RSO));
-
-    // Per-agent per-RSO tracking: steps since this agent last observed each RSO
     env->steps_since_observed = (int*)calloc(
         env->num_agents * env->num_rso, sizeof(int));
-
-    // Top-K index mapping
     env->top_k_indices = (int*)calloc(
         env->num_agents * env->rso_top_k, sizeof(int));
-
-    // Sort scratch buffers
-    env->priority_sort_indices = (int*)calloc(env->num_rso, sizeof(int));
-    env->priority_sort_values = (float*)calloc(env->num_rso, sizeof(float));
-
-    // Top-K output buffers
-    env->topk_out_indices = (int*)calloc(env->rso_top_k, sizeof(int));
-    env->topk_out_values  = (float*)calloc(env->rso_top_k, sizeof(float));
-
-    // Agent-independent base priority + reachability cache
-    env->base_priority   = (float*)calloc(env->num_rso, sizeof(float));
+    env->sort_buffer = (float*)calloc(env->num_rso, sizeof(float));
     env->reachable_flags = (int*)calloc(env->num_rso, sizeof(int));
+    env->shortlist_score = (float*)calloc(env->num_rso, sizeof(float));
+    env->reduction_buffer = (float*)calloc(env->num_rso * 3, sizeof(float));
 
-    // Reduction accumulator
-    env->reduction_buffer = (float*)calloc(env->num_rso * 4, sizeof(float));
-
-    // External-target override buffer (benchmark reachable-set access; off by default)
-    env->external_targets = (int*)calloc(env->num_agents, sizeof(int));
-    env->external_target_active = 0;
-
-    // Compute observation size
     env->obs_size = calc_obs_size(env->num_agents, env->rso_top_k);
 
-    // Observation layout offsets
     env->self_obs_offset = 0;
     env->agents_obs_offset = SELF_OBS_SIZE;
     env->rso_obs_offset = SELF_OBS_SIZE + OTHER_AGENT_SIZE * (env->num_agents - 1);
 
-    // Convert degrees to radians for sensor params
     float fov_rad = env->fov_deg * DEG2RAD;
     float slew_rad = env->max_slew_rate_deg * DEG2RAD;
     for (int i = 0; i < env->num_agents; i++) {
@@ -1258,7 +791,6 @@ void init(OrbitalEyesSandbox* env) {
         env->satellites[i].max_slew_rate = slew_rad;
     }
 
-    // Initialise steps_since_observed to -1 (never observed)
     for (int i = 0; i < env->num_agents * env->num_rso; i++) {
         env->steps_since_observed[i] = -1;
     }
@@ -1266,7 +798,7 @@ void init(OrbitalEyesSandbox* env) {
     env->client = NULL;
 }
 
-// ─── Sensor slew: rotate sensor_dir toward target_dir, rate-limited ───
+// Rotate the boresight towards a target direction by at most max_rate * dt
 static void slew_sensor(float* dir, const float* target, float max_rate, float dt) {
     // Compute angle between current direction and target
     float dot = dir[0]*target[0] + dir[1]*target[1] + dir[2]*target[2];
@@ -1311,15 +843,8 @@ static void slew_sensor(float* dir, const float* target, float max_rate, float d
     vec3_normalize(&dir[0], &dir[1], &dir[2]);
 }
 
-// ─── Earth occlusion test ───
-// Returns 1 if line of sight from observer to target is blocked by Earth sphere.
-// Both endpoints (satellite and RSO) are always above the surface, so the
-// segment can only be blocked when its closest approach to Earth centre falls
-// strictly inside the segment AND below the surface. That lets us skip the
-// square root taken on the previous formulation: we test the closest-approach
-// parameter t* = -b/(2a) and the minimum value f(t*) = c - b^2/(4a) of the
-// quadratic |obs + t d|^2 - R^2 directly. Mathematically identical to the
-// two-root test for endpoints outside the sphere.
+// 1 if the Earth blocks the line of sight. Both endpoints are above the surface, so the segment is blocked when
+// its closest approach to the Earth's centre lies inside the segment and below the surface.
 static int earth_occluded(const float* obs_pos, const float* tgt_pos) {
     float dx = tgt_pos[0] - obs_pos[0];
     float dy = tgt_pos[1] - obs_pos[1];
@@ -1344,13 +869,11 @@ static int earth_occluded(const float* obs_pos, const float* tgt_pos) {
     return min_f < 0.0f;
 }
 
-// ─── Observation quality ───
+// Measurement quality in [0, 1]: weighted range, off-boresight and size factors
 static float compute_obs_quality(
     OrbitalEyesSandbox* env, const float* sat_pos, const float* sat_dir,
     const float* rso_pos, float rso_size)
 {
-    if (env->quality_mode == 0) return 1.0f;  // Simple binary
-
     float dx = rso_pos[0] - sat_pos[0];
     float dy = rso_pos[1] - sat_pos[1];
     float dz = rso_pos[2] - sat_pos[2];
@@ -1378,110 +901,25 @@ static float compute_obs_quality(
     return clampf(quality, 0.0f, 1.0f);
 }
 
-// ─── Simple insertion sort by priority (descending) ───
-static void sort_by_priority_desc(int* indices, float* values, int n) {
-    for (int i = 1; i < n; i++) {
-        float val = values[i];
-        int idx = indices[i];
-        int j = i - 1;
-        while (j >= 0 && values[j] < val) {
-            values[j + 1] = values[j];
-            indices[j + 1] = indices[j];
-            j--;
-        }
-        values[j + 1] = val;
-        indices[j + 1] = idx;
-    }
+// Candidate features: the drop of u_r + u_t + u_n one measurement would give with the boresight on the object, and
+// the time to bring the object into the field of view at the maximum slew rate (object motion ignored)
+static inline void candidate_physics(OrbitalEyesSandbox* env, const Satellite* sat, const RSO* rso,
+                                     float* eig, float* t_acq) {
+    float d[3] = {rso->pos[0] - sat->pos[0], rso->pos[1] - sat->pos[1], rso->pos[2] - sat->pos[2]};
+    float dist = sqrtf(fmaxf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2], 1e-12f));
+    float c = clampf((d[0] * sat->sensor_dir[0] + d[1] * sat->sensor_dir[1] + d[2] * sat->sensor_dir[2]) / dist, -1.0f, 1.0f);
+    *t_acq = fmaxf(acosf(c) - sat->fov, 0.0f) / fmaxf(sat->max_slew_rate, 1e-9f);
+    float on_target[3] = {d[0] / dist, d[1] / dist, d[2] / dist};
+    float q = compute_obs_quality(env, sat->pos, on_target, rso->pos, rso->size);
+    float n = env->ekf_meas_sigma / fmaxf(q, 0.05f);
+    float s3[3] = {rso->u_r, rso->u_t, rso->u_n};
+    float e = 0.0f;
+    for (int i = 0; i < 3; i++) e += s3[i] - s3[i] * n / sqrtf(s3[i] * s3[i] + n * n + 1e-12f);
+    *eig = e;
 }
 
-// ─── Min-heap helpers for top-K selection ───
-static inline void _heap_sift_down(int* indices, float* values, int n, int i) {
-    while (1) {
-        int smallest = i;
-        int l = 2 * i + 1;
-        int r = 2 * i + 2;
-        if (l < n && values[l] < values[smallest]) smallest = l;
-        if (r < n && values[r] < values[smallest]) smallest = r;
-        if (smallest == i) break;
-        // swap
-        float tv = values[i]; values[i] = values[smallest]; values[smallest] = tv;
-        int   ti = indices[i]; indices[i] = indices[smallest]; indices[smallest] = ti;
-        i = smallest;
-    }
-}
-
-// Select the top-K elements by largest value using a min-heap of size K.
-// Result is written to out_indices/out_values, sorted descending.
-// all_values is READ-ONLY (not modified).
-static void top_k_desc(const int* all_indices, const float* all_values, int n, int k,
-                        int* out_indices, float* out_values) {
-    if (k <= 0) return;
-    if (k >= n) {
-        // Need all elements – copy and sort in place
-        memcpy(out_indices, all_indices, n * sizeof(int));
-        memcpy(out_values, all_values, n * sizeof(float));
-        sort_by_priority_desc(out_indices, out_values, n);
-        return;
-    }
-
-    // Seed the min-heap with the first K elements
-    memcpy(out_indices, all_indices, k * sizeof(int));
-    memcpy(out_values, all_values, k * sizeof(float));
-
-    // Build min-heap (smallest value at root)
-    for (int i = k / 2 - 1; i >= 0; i--)
-        _heap_sift_down(out_indices, out_values, k, i);
-
-    // Scan remaining elements; replace root if larger
-    for (int i = k; i < n; i++) {
-        if (all_values[i] > out_values[0]) {
-            out_values[0]  = all_values[i];
-            out_indices[0] = all_indices[i];
-            _heap_sift_down(out_indices, out_values, k, 0);
-        }
-    }
-
-    // Sort the K winners descending (K is tiny – insertion sort)
-    for (int i = 1; i < k; i++) {
-        float val = out_values[i];
-        int   idx = out_indices[i];
-        int j = i - 1;
-        while (j >= 0 && out_values[j] < val) {
-            out_values[j + 1]  = out_values[j];
-            out_indices[j + 1] = out_indices[j];
-            j--;
-        }
-        out_values[j + 1]  = val;
-        out_indices[j + 1] = idx;
-    }
-}
-
-// ─── Compute population objective J ───
-static float compute_population_objective(OrbitalEyesSandbox* env) {
-    float sum_U = 0.0f;
-    float max_U = 0.0f;
-    int above_threshold = 0;
-
-    for (int i = 0; i < env->num_rso; i++) {
-        RSO* r = &env->rsos[i];
-        float U = surrogate_u_sum_now(r, env);
-        sum_U += U;
-        if (U > max_U) max_U = U;
-        if (U > env->uncertainty_threshold) above_threshold++;
-    }
-
-    float mean_U = sum_U / (float)env->num_rso;
-    float frac_above = (float)above_threshold / (float)env->num_rso;
-
-    return env->alpha_u * mean_U + env->alpha_v * frac_above;
-}
-
-
-// Risk-aware catalogue badness for reward_mode=2.
-// Lower is better. The log transform keeps extreme outliers important without
-// letting one RSO explode the reward scale.
-static float compute_catalogue_badness(
-    OrbitalEyesSandbox* env, float* out_tail_badness, float* out_frac_above) {
+// Log-scaled catalogue badness against the custody threshold, reported in the episode log
+static float compute_catalogue_badness(OrbitalEyesSandbox* env, float* out_tail_badness) {
     float target = env->uncertainty_threshold;
     if (target <= 1e-6f) target = env->U_ref;
     if (target <= 1e-6f) target = 1.0f;
@@ -1489,23 +927,23 @@ static float compute_catalogue_badness(
     float sum_badness = 0.0f;
     int above_threshold = 0;
     for (int i = 0; i < env->num_rso; i++) {
-        float U = surrogate_u_sum_now(&env->rsos[i], env);
+        float U = env->rsos[i].u_sum;
         float x = fmaxf(U / target, 0.0f);
         float b = log1pf(x);
-        env->priority_sort_values[i] = b;
+        env->sort_buffer[i] = b;
         sum_badness += b;
         if (x > 1.0f) above_threshold++;
     }
 
     // Sort descending for the worst-tail term. num_rso is small in these envs.
     for (int i = 1; i < env->num_rso; i++) {
-        float key = env->priority_sort_values[i];
+        float key = env->sort_buffer[i];
         int j = i - 1;
-        while (j >= 0 && env->priority_sort_values[j] < key) {
-            env->priority_sort_values[j + 1] = env->priority_sort_values[j];
+        while (j >= 0 && env->sort_buffer[j] < key) {
+            env->sort_buffer[j + 1] = env->sort_buffer[j];
             j--;
         }
-        env->priority_sort_values[j + 1] = key;
+        env->sort_buffer[j + 1] = key;
     }
 
     int tail_n = (int)ceilf(env->reward_tail_frac * (float)env->num_rso);
@@ -1513,89 +951,41 @@ static float compute_catalogue_badness(
     if (tail_n > env->num_rso) tail_n = env->num_rso;
 
     float tail_sum = 0.0f;
-    for (int i = 0; i < tail_n; i++) tail_sum += env->priority_sort_values[i];
+    for (int i = 0; i < tail_n; i++) tail_sum += env->sort_buffer[i];
 
     float mean_badness = sum_badness / (float)env->num_rso;
     float tail_badness = tail_sum / (float)tail_n;
     float frac_above = (float)above_threshold / (float)env->num_rso;
 
     if (out_tail_badness) *out_tail_badness = tail_badness;
-    if (out_frac_above) *out_frac_above = frac_above;
 
     return env->reward_mean_weight * mean_badness
          + env->reward_tail_weight * tail_badness
          + env->reward_threshold_weight * frac_above;
 }
 
-// Tail-sensitive reward badness for reward_mode=4. This uses a tighter
-// uncertainty scale, the worst tail, and the single worst RSO.
-static float compute_tail_sensitive_badness(OrbitalEyesSandbox* env) {
-    float target = env->reward_u_target;
-    if (target <= 1e-6f) target = 1.0f;
-
-    float sum_badness = 0.0f;
-    float max_badness = 0.0f;
-    int above_threshold = 0;
-    for (int i = 0; i < env->num_rso; i++) {
-        float U = surrogate_u_sum_now(&env->rsos[i], env);
-        float b = log1pf(fmaxf(U / target, 0.0f));
-        env->priority_sort_values[i] = b;
-        sum_badness += b;
-        if (b > max_badness) max_badness = b;
-        if (U > target) above_threshold++;
-    }
-
-    for (int i = 1; i < env->num_rso; i++) {
-        float key = env->priority_sort_values[i];
-        int j = i - 1;
-        while (j >= 0 && env->priority_sort_values[j] < key) {
-            env->priority_sort_values[j + 1] = env->priority_sort_values[j];
-            j--;
-        }
-        env->priority_sort_values[j + 1] = key;
-    }
-
-    int tail_n = (int)ceilf(env->reward_tail_frac * (float)env->num_rso);
-    if (tail_n < 1) tail_n = 1;
-    if (tail_n > env->num_rso) tail_n = env->num_rso;
-
-    float tail_sum = 0.0f;
-    for (int i = 0; i < tail_n; i++) {
-        tail_sum += env->priority_sort_values[i];
-    }
-
-    float mean_badness = sum_badness / (float)env->num_rso;
-    float tail_badness = tail_sum / (float)tail_n;
-    float frac_above = (float)above_threshold / (float)env->num_rso;
-
-    return env->reward_mean_weight * mean_badness
-         + env->reward_tail_weight * tail_badness
-         + env->reward_max_weight * max_badness
-         + env->reward_threshold_weight * frac_above;
-}
-
-// Precision-target badness for reward_mode=5. This keeps the reward focused
-// on the fine-performance regime instead of the broad custody threshold.
+// Reward badness: log terms of the mean, top-tail and maximum U against fixed targets, plus a sigmoid around the
+// fine max-U target
 static float compute_precision_badness(OrbitalEyesSandbox* env) {
     float sum_U = 0.0f;
     float max_U = 0.0f;
 
     for (int i = 0; i < env->num_rso; i++) {
-        float U = fmaxf(surrogate_u_sum_now(&env->rsos[i], env), 0.0f);
+        float U = fmaxf(env->rsos[i].u_sum, 0.0f);
         sum_U += U;
         if (U > max_U) max_U = U;
-        env->priority_sort_values[i] = U;
+        env->sort_buffer[i] = U;
     }
 
     // Sort descending so the top tail is a stable p90-style population term.
     for (int i = 1; i < env->num_rso; i++) {
-        float key = env->priority_sort_values[i];
+        float key = env->sort_buffer[i];
         int j = i - 1;
-        while (j >= 0 && env->priority_sort_values[j] < key) {
-            env->priority_sort_values[j + 1] = env->priority_sort_values[j];
+        while (j >= 0 && env->sort_buffer[j] < key) {
+            env->sort_buffer[j + 1] = env->sort_buffer[j];
             j--;
         }
-        env->priority_sort_values[j + 1] = key;
+        env->sort_buffer[j + 1] = key;
     }
 
     int tail_n = (int)ceilf(env->reward_tail_frac * (float)env->num_rso);
@@ -1604,7 +994,7 @@ static float compute_precision_badness(OrbitalEyesSandbox* env) {
 
     float tail_sum = 0.0f;
     for (int i = 0; i < tail_n; i++) {
-        tail_sum += env->priority_sort_values[i];
+        tail_sum += env->sort_buffer[i];
     }
 
     float mean_U = sum_U / (float)env->num_rso;
@@ -1676,12 +1066,10 @@ static float compute_fine_mean_score(OrbitalEyesSandbox* env) {
     return sqrtf(x);
 }
 
-// Forward declaration
 static void compute_observations(OrbitalEyesSandbox* env);
 static void set_was_my_target(OrbitalEyesSandbox* env);
 
-// ─── Reset ───
-
+// Position of the site, and optionally the boresight reset to the zenith
 static void set_ground_sensor_state(OrbitalEyesSandbox* env, Satellite* s, int reset_pointing) {
     float lat = env->ground_lat_deg * DEG2RAD;
     float lon = env->ground_lon_deg * DEG2RAD;
@@ -1708,74 +1096,19 @@ static void set_ground_sensor_state(OrbitalEyesSandbox* env, Satellite* s, int r
 
 void c_reset(OrbitalEyesSandbox* env) {
     env->tick = 0;
+    env->u_mean_accum = 0.0;
     env->epoch_time = 0.0f;
 
-    // Initialise satellite orbital elements from multi-orbit configuration
-    int sat_idx = 0;
-    for (int o = 0; o < env->num_orbits; o++) {
-        OrbitConfig* oc = &env->orbits[o];
-        float inc_rad = oc->inc * DEG2RAD;
-        float raan_rad = oc->raan * DEG2RAD;
-        float omega_rad = oc->omega * DEG2RAD;
-
-        for (int j = 0; j < oc->num_sats && sat_idx < env->num_agents; j++) {
-            Satellite* s = &env->satellites[sat_idx];
-            s->oe_a = oc->a;
-            s->oe_e = oc->e;
-            s->oe_inc = inc_rad;
-            s->oe_raan = raan_rad;
-            s->oe_omega = omega_rad;
-            s->orbit_id = o;
-            // Equally space satellites within this orbit in mean anomaly
-            s->oe_M0 = 2.0f * PI * (float)j / (float)oc->num_sats;
-
-            // Precompute orbital invariants
-            precompute_orbital_cache(
-                s->oe_a, s->oe_e, s->oe_inc, env->propagation_mode,
-                &s->oe_n, &s->oe_sqrt_mu_a, &s->oe_sqrt_1_e2,
-                &s->oe_cos_inc, &s->oe_sin_inc,
-                &s->oe_raan_dot, &s->oe_omega_dot);
-
-            // Cache the constant perifocal→ECI rotation columns (used by the
-            // fast per-step propagator when there is no J2 secular drift).
-            precompute_rotation_columns(
-                s->oe_raan, s->oe_omega, s->oe_cos_inc, s->oe_sin_inc,
-                &s->oe_Px, &s->oe_Py, &s->oe_Pz,
-                &s->oe_Qx, &s->oe_Qy, &s->oe_Qz);
-
-            // Compute initial position
-            propagate_cached(
-                s->oe_a, s->oe_e, s->oe_raan, s->oe_omega, s->oe_M0,
-                0.0f,
-                s->oe_n, s->oe_sqrt_mu_a, s->oe_sqrt_1_e2,
-                s->oe_cos_inc, s->oe_sin_inc,
-                s->oe_raan_dot, s->oe_omega_dot,
-                &s->pos[0], &s->pos[1], &s->pos[2],
-                &s->vel[0], &s->vel[1], &s->vel[2]);
-
-            // Initialise sensor pointing: nadir for orbiting sensors, zenith for ground sensors.
-            s->sensor_dir[0] = -s->pos[0];
-            s->sensor_dir[1] = -s->pos[1];
-            s->sensor_dir[2] = -s->pos[2];
-            vec3_normalize(&s->sensor_dir[0], &s->sensor_dir[1], &s->sensor_dir[2]);
-            if (env->ground_sensor) {
-                set_ground_sensor_state(env, s, 1);
-            }
-
-            s->last_action = 0;
-            s->last_action_idx = 0;
-            s->last_delta[0] = 0.0f;
-            s->last_delta[1] = 0.0f;
-            s->observed_any = 0;
-            s->prev_sensor_dir[0] = s->sensor_dir[0];
-            s->prev_sensor_dir[1] = s->sensor_dir[1];
-            s->prev_sensor_dir[2] = s->sensor_dir[2];
-
-            sat_idx++;
-        }
+    // Sensors at the site, boresight at the zenith
+    for (int a = 0; a < env->num_agents; a++) {
+        Satellite* s = &env->satellites[a];
+        set_ground_sensor_state(env, s, 1);
+        s->last_action = 0;
+        s->last_action_idx = 0;
+        s->observed_any = 0;
     }
 
-    // Initialise RSO population with randomised orbital elements
+    // Objects with random orbital elements
     for (int i = 0; i < env->num_rso; i++) {
         RSO* r = &env->rsos[i];
         r->oe_a = randf(env->rso_a_min, env->rso_a_max);
@@ -1785,31 +1118,24 @@ void c_reset(OrbitalEyesSandbox* env) {
         r->oe_omega = randf(env->rso_omega_min * DEG2RAD, env->rso_omega_max * DEG2RAD);
         r->oe_M0 = randf(0.0f, 2.0f * PI);
 
-        // Precompute orbital invariants
         precompute_orbital_cache(
-            r->oe_a, r->oe_e, r->oe_inc, env->propagation_mode,
+            r->oe_a, r->oe_e, r->oe_inc,
             &r->oe_n, &r->oe_sqrt_mu_a, &r->oe_sqrt_1_e2,
-            &r->oe_cos_inc, &r->oe_sin_inc,
-            &r->oe_raan_dot, &r->oe_omega_dot);
-
-        // Cache the constant perifocal→ECI rotation columns.
+            &r->oe_cos_inc, &r->oe_sin_inc);
         precompute_rotation_columns(
             r->oe_raan, r->oe_omega, r->oe_cos_inc, r->oe_sin_inc,
             &r->oe_Px, &r->oe_Py, &r->oe_Pz,
             &r->oe_Qx, &r->oe_Qy, &r->oe_Qz);
 
-        // Compute initial position
         propagate_cached(
             r->oe_a, r->oe_e, r->oe_raan, r->oe_omega, r->oe_M0,
             0.0f,
             r->oe_n, r->oe_sqrt_mu_a, r->oe_sqrt_1_e2,
             r->oe_cos_inc, r->oe_sin_inc,
-            r->oe_raan_dot, r->oe_omega_dot,
             &r->pos[0], &r->pos[1], &r->pos[2],
             &r->vel[0], &r->vel[1], &r->vel[2]);
 
-        // Initial uncertainty state — sampled uniformly within [min, max].
-        // If max <= min the value is fixed (backwards-compatible).
+        // Initial catalogue: sigmas and age sampled in [min, max], the sigmas then grown over that age
         float ur_max  = fmaxf(env->u_init_r,        env->u_init_r_max);
         float ut_max  = fmaxf(env->u_init_t,        env->u_init_t_max);
         float un_max  = fmaxf(env->u_init_n,        env->u_init_n_max);
@@ -1820,44 +1146,27 @@ void c_reset(OrbitalEyesSandbox* env) {
         float init_n   = randf(env->u_init_n,       un_max);
         float init_sv  = randf(env->sigma_vel_init, sv_max);
         float init_age = randf(env->age_init,       age_max);
-        r->u_r = init_r;
-        r->u_t = init_t;
-        r->u_n = init_n;
         r->sigma_vel = init_sv;
         r->age = init_age;
-
-        if (env->uncertainty_mode == 2) {
-            float age = init_age;
-            r->u_r = fmaxf(env->u_min_r,
-                init_r + (env->growth_a_r + 0.5f * env->growth_b_r * age) * age);
-            r->u_t = fmaxf(env->u_min_t,
-                init_t + (env->growth_a_t + 0.5f * env->growth_b_t * age) * age);
-            r->u_n = fmaxf(env->u_min_n,
-                init_n + (env->growth_a_n + 0.5f * env->growth_b_n * age) * age);
-            if (env->growth_mode >= 1) {
-                r->sigma_vel = fmaxf(env->vel_u_min, init_sv + env->k_v * age);
-            }
-        }
-        r->u_anchor_sum = r->u_r + r->u_t + r->u_n;
-
-        // Initialize EKF covariance. Mode 1 uses it only at observation events;
-        // mode 2 propagates it every step for the whole catalogue.
+        float age = init_age;
+        r->u_r = fmaxf(env->u_min_r,
+            init_r + (env->growth_a_r + 0.5f * env->growth_b_r * age) * age);
+        r->u_t = fmaxf(env->u_min_t,
+            init_t + (env->growth_a_t + 0.5f * env->growth_b_t * age) * age);
+        r->u_n = fmaxf(env->u_min_n,
+            init_n + (env->growth_a_n + 0.5f * env->growth_b_n * age) * age);
+        r->u_sum = r->u_r + r->u_t + r->u_n;
         ekf_init_P(r->P, r->pos, r->vel,
                    r->u_r, r->u_t, r->u_n, r->sigma_vel);
-        r->ekf_anchor_fresh = (env->uncertainty_mode == 2) ? 1 : 0;
 
-        // Random object size
         r->size = randf(env->rso_size_min, env->rso_size_max);
-        r->priority = 0.0f;
         r->num_agents_observing = 0;
     }
 
-    // Reset per-agent tracking
     for (int i = 0; i < env->num_agents * env->num_rso; i++) {
         env->steps_since_observed[i] = -1;
     }
 
-    // Zero out top-K indices
     memset(env->top_k_indices, 0,
            env->num_agents * env->rso_top_k * sizeof(int));
 
@@ -1868,35 +1177,11 @@ void c_reset(OrbitalEyesSandbox* env) {
     env->episode_return_accum = 0.0f;
     env->total_observations_accum = 0.0f;
 
-    // Auto-compute reward_baseline if set to 0:
-    // Subtract constant growth cost so the agent isn't punished for what it can't control.
-    // This centres reward at 0 when the agent does nothing.
-    if (env->reward_baseline <= 0.0f) {
-        env->reward_baseline = env->alpha_u
-            * (env->growth_a_r + env->growth_a_t + env->growth_a_n) * env->dt;
-    }
-
-    // Auto-compute reward_scale if set to 0:
-    // Normalise by the max single-step observation benefit so that
-    // "all agents observe perfectly" → reward ≈ +1.
-    if (env->reward_scale <= 0.0f) {
-        float obs_reduction = env->alpha_r + env->alpha_t + env->alpha_n;
-        env->reward_scale = env->alpha_u * (float)env->num_agents * obs_reduction
-                          / (float)env->num_rso;
-        if (env->reward_scale < 1e-8f) env->reward_scale = 1.0f;  // safety
-    }
-
-    // Compute initial J_prev
-    env->J_prev = compute_population_objective(env);
-
-    // Reference uncertainty for level-based reward (reward_mode=1).
-    // Computed from the ACTUAL mean initial uncertainty across all RSOs after
-    // randomisation, so r = 1 - mean_U/U_ref starts at exactly 0 each episode
-    // regardless of the initial distribution shape.
+    // Reference mean U of the log
     {
         float sum_U_init = 0.0f;
         for (int i = 0; i < env->num_rso; i++) {
-            sum_U_init += surrogate_u_sum_now(&env->rsos[i], env);
+            sum_U_init += env->rsos[i].u_sum;
         }
         if (env->reward_u_ref > 0.0f) {
             env->U_ref = env->reward_u_ref;
@@ -1910,7 +1195,7 @@ void c_reset(OrbitalEyesSandbox* env) {
         float max_U0 = 0.0f;
         int above_threshold0 = 0;
         for (int i = 0; i < env->num_rso; i++) {
-            float U0 = surrogate_u_sum_now(&env->rsos[i], env);
+            float U0 = env->rsos[i].u_sum;
             sum_U0 += U0;
             if (U0 > max_U0) max_U0 = U0;
             if (U0 > env->uncertainty_threshold) above_threshold0++;
@@ -1919,43 +1204,81 @@ void c_reset(OrbitalEyesSandbox* env) {
         env->initial_max_uncertainty = max_U0;
         env->initial_fraction_above_threshold = (float)above_threshold0 / (float)env->num_rso;
     }
-    if (env->reward_mode == 4) {
-        env->badness_initial = compute_tail_sensitive_badness(env);
-    } else if (env->reward_mode == 5) {
-        env->badness_initial = compute_precision_badness(env);
-    } else {
-        env->badness_initial = compute_catalogue_badness(env, NULL, NULL);
-    }
+    env->badness_initial = compute_precision_badness(env);
     env->badness_prev = env->badness_initial;
     if (env->badness_initial < 1e-6f) env->badness_initial = 1.0f;
 
-    // Build initial observations
     compute_observations(env);
     set_was_my_target(env);
 }
 
-// ─── Build observations for all agents ───
-static void compute_observations(OrbitalEyesSandbox* env) {
-    float fov_cos = cosf(env->satellites[0].fov);  // all sensors have same FOV
+// State snapshots, for the rollout planner that simulates candidate actions on exact copies of the env.
+// Phase I has no hidden state: the catalogue is the truth and a step draws no random numbers, so a snapshot holds
+// the clock, the reward accumulators, every sensor and object and the per-sensor counters. The configuration stays
+// the env's own; the header guards against a mismatch.
+#define OES_SNAP_MAGIC 0x4F455331U
+typedef struct {
+    unsigned int magic, num_agents, num_rso, rso_bytes, sat_bytes, top_k;
+    int tick;
+    double u_mean_accum;
+    float epoch_time, U_ref, episode_return_accum, total_observations_accum, badness_prev, badness_initial;
+    float initial_mean_uncertainty, initial_max_uncertainty, initial_fraction_above_threshold;
+} SnapHeader;
 
-    // ── Pre-compute agent-independent base priority (once per step) ──
-    for (int r = 0; r < env->num_rso; r++) {
-        RSO* rso = &env->rsos[r];
-        float U = surrogate_u_sum_now(rso, env);
-        env->base_priority[r] = env->priority_alpha * U
-                               + env->priority_beta * rso->age;
-        env->priority_sort_indices[r] = r;  // identity permutation
-    }
+static size_t snapshot_size(const OrbitalEyesSandbox* env) {
+    size_t n = (size_t)env->num_rso, a = (size_t)env->num_agents, k = (size_t)env->rso_top_k;
+    return sizeof(SnapHeader) + a * sizeof(Satellite) + n * sizeof(RSO) + a * n * sizeof(int) + a * k * sizeof(int);
+}
+
+static void snapshot_save(const OrbitalEyesSandbox* env, unsigned char* buf) {
+    size_t n = (size_t)env->num_rso, a = (size_t)env->num_agents, k = (size_t)env->rso_top_k;
+    SnapHeader h = {OES_SNAP_MAGIC, (unsigned)a, (unsigned)n, (unsigned)sizeof(RSO), (unsigned)sizeof(Satellite),
+                    (unsigned)k, env->tick, env->u_mean_accum, env->epoch_time, env->U_ref,
+                    env->episode_return_accum, env->total_observations_accum, env->badness_prev, env->badness_initial,
+                    env->initial_mean_uncertainty, env->initial_max_uncertainty, env->initial_fraction_above_threshold};
+    memcpy(buf, &h, sizeof h); buf += sizeof h;
+    memcpy(buf, env->satellites, a * sizeof(Satellite)); buf += a * sizeof(Satellite);
+    memcpy(buf, env->rsos, n * sizeof(RSO)); buf += n * sizeof(RSO);
+    memcpy(buf, env->steps_since_observed, a * n * sizeof(int)); buf += a * n * sizeof(int);
+    memcpy(buf, env->top_k_indices, a * k * sizeof(int));
+}
+
+// Returns 0 on success, -1 if the snapshot was recorded with another population or layout.
+static int snapshot_load(OrbitalEyesSandbox* env, const unsigned char* buf) {
+    size_t n = (size_t)env->num_rso, a = (size_t)env->num_agents, k = (size_t)env->rso_top_k;
+    SnapHeader h;
+    memcpy(&h, buf, sizeof h); buf += sizeof h;
+    if (h.magic != OES_SNAP_MAGIC || h.num_agents != a || h.num_rso != n || h.rso_bytes != sizeof(RSO)
+            || h.sat_bytes != sizeof(Satellite) || h.top_k != k || h.tick < 0 || h.tick >= env->max_steps)
+        return -1;
+    env->tick = h.tick; env->u_mean_accum = h.u_mean_accum; env->epoch_time = h.epoch_time;
+    env->U_ref = h.U_ref; env->episode_return_accum = h.episode_return_accum;
+    env->total_observations_accum = h.total_observations_accum; env->badness_prev = h.badness_prev;
+    env->badness_initial = h.badness_initial; env->initial_mean_uncertainty = h.initial_mean_uncertainty;
+    env->initial_max_uncertainty = h.initial_max_uncertainty;
+    env->initial_fraction_above_threshold = h.initial_fraction_above_threshold;
+    memcpy(env->satellites, buf, a * sizeof(Satellite)); buf += a * sizeof(Satellite);
+    memcpy(env->rsos, buf, n * sizeof(RSO)); buf += n * sizeof(RSO);
+    memcpy(env->steps_since_observed, buf, a * n * sizeof(int)); buf += a * n * sizeof(int);
+    memcpy(env->top_k_indices, buf, a * k * sizeof(int));
+    memset(env->rewards, 0, a * sizeof(float));
+    memset(env->terminals, 0, a * sizeof(unsigned char));
+    compute_observations(env);
+    set_was_my_target(env);
+    return 0;
+}
+
+// Observations of every sensor
+static void compute_observations(OrbitalEyesSandbox* env) {
+    float fov_cos = cosf(env->satellites[0].fov);  // all sensors have the same FOV
 
     for (int a = 0; a < env->num_agents; a++) {
         Satellite* sat = &env->satellites[a];
         float* obs = env->observations + a * env->obs_size;
 
-        // Zero all observations
         memset(obs, 0, env->obs_size * sizeof(float));
 
-        // ── Self state (12) ──
-        // pos(3), vel(3), sensor_dir(3), prev_action_norm(1), last_delta(1), fov_norm(1)
+        // Ego token: position, velocity, boresight, last action slot / K, 0, FOV / pi
         int idx = 0;
         obs[idx++] = tanhf(sat->pos[0] / env->obs_dist_norm);
         obs[idx++] = tanhf(sat->pos[1] / env->obs_dist_norm);
@@ -1966,17 +1289,11 @@ static void compute_observations(OrbitalEyesSandbox* env) {
         obs[idx++] = sat->sensor_dir[0];
         obs[idx++] = sat->sensor_dir[1];
         obs[idx++] = sat->sensor_dir[2];
-        // Previous action (normalised)
-        if (env->action_mode == 0) {
-            obs[idx++] = (float)sat->last_action_idx / (float)(env->rso_top_k > 0 ? env->rso_top_k : 1);
-        } else {
-            obs[idx++] = sat->last_delta[0];  // already in [-1,1]
-        }
-        obs[idx++] = (env->action_mode == 1) ? sat->last_delta[1] : 0.0f;
-        obs[idx++] = sat->fov / PI;  // normalised
+        obs[idx++] = (float)sat->last_action_idx / (float)(env->rso_top_k > 0 ? env->rso_top_k : 1);
+        obs[idx++] = 0.0f;
+        obs[idx++] = sat->fov / PI;
 
-        // ── Other agents (num_agents-1 × 7) ──
-        // rel_pos(3), sensor_dir(3), is_observing(1)
+        // Teammate tokens: relative position, boresight, measured at the last step
         int agent_idx = 0;
         for (int j = 0; j < env->num_agents; j++) {
             if (j == a) continue;
@@ -1988,22 +1305,11 @@ static void compute_observations(OrbitalEyesSandbox* env) {
             obs[base + 3] = other->sensor_dir[0];
             obs[base + 4] = other->sensor_dir[1];
             obs[base + 5] = other->sensor_dir[2];
-            // is_observing: 1 if the other agent observed at least one RSO last step
             obs[base + 6] = (float)other->observed_any;
             agent_idx++;
         }
 
-        // ── RSO tokens (top_k × 17) ──
-        // Compute per-agent priority: base_priority + reachability offset.
-        // Reachable RSOs keep positive priority; unreachable get pushed
-        // below all reachable ones (negative offset).
-        //
-        // This is the dominant per-step cost, so the reachability test is
-        // inlined and written branchlessly to let the compiler vectorise the
-        // scan over the full catalogue. The Earth-occlusion quadratic
-        // |sat + t d|^2 - R^2 has an agent-constant term c = |sat|^2 - R^2 that
-        // is hoisted out of the loop; the segment is blocked iff its closest
-        // approach lies inside (0,1) and dips below the surface (min_f < 0).
+        // Reachability of every object (Earth occlusion and range), branchless so the scan vectorises
         {
             float sx = sat->pos[0], sy = sat->pos[1], sz = sat->pos[2];
             float sat_c = sx * sx + sy * sy + sz * sz
@@ -2012,9 +1318,7 @@ static void compute_observations(OrbitalEyesSandbox* env) {
             int use_range = env->enable_range_mask;
             float max_r2 = env->max_obs_range * env->max_obs_range;
             const RSO* rsos = env->rsos;
-            const float* bp = env->base_priority;
             int* rf = env->reachable_flags;
-            float* pv = env->priority_sort_values;
             for (int r = 0; r < env->num_rso; r++) {
                 float dx = rsos[r].pos[0] - sx;
                 float dy = rsos[r].pos[1] - sy;
@@ -2029,44 +1333,33 @@ static void compute_observations(OrbitalEyesSandbox* env) {
                 int out_of_range = use_range & (aa > max_r2);
                 int reachable = !(blocked | out_of_range);
                 rf[r] = reachable;
-                pv[r] = reachable ? bp[r] : bp[r] - 1e6f;
             }
         }
-
-        // Select action slots. Fixed-size LSTM baselines keep slot k tied to
-        // global RSO k; dynamic attention policies keep the priority top-K.
-        if (env->fixed_rso_slots) {
-            for (int k = 0; k < env->rso_top_k; k++) {
-                env->topk_out_indices[k] = (k < env->num_rso) ? k : -1;
-                env->topk_out_values[k] = (k < env->num_rso) ? env->priority_sort_values[k] : -1e9f;
+        // Candidate tokens: slot k is object k, or the shortlist (unreachable objects rank last)
+        if (env->shortlist) {
+            for (int r = 0; r < env->num_rso; r++) {
+                float e, t;
+                candidate_physics(env, sat, &env->rsos[r], &e, &t);
+                env->shortlist_score[r] = env->reachable_flags[r] ? e / (env->dt + t) : -1.0f;
             }
-        } else {
-            top_k_desc(env->priority_sort_indices, env->priority_sort_values,
-                       env->num_rso, env->rso_top_k,
-                       env->topk_out_indices, env->topk_out_values);
+            for (int k = 0; k < env->rso_top_k; k++) {   // selection of the K best, ties to the lower index
+                int best = -1;
+                for (int r = 0; r < env->num_rso; r++)
+                    if (env->shortlist_score[r] > -2.0f && (best < 0 || env->shortlist_score[r] > env->shortlist_score[best]))
+                        best = r;
+                env->top_k_indices[a * env->rso_top_k + k] = best;
+                if (best >= 0) env->shortlist_score[best] = -3.0f;
+            }
         }
-
-        int tokens_written = 0;
-        // Sensor boresight in spherical coordinates is agent-constant across the
-        // top-K tokens; compute it once instead of per candidate.
-        float s_el = asinf(clampf(sat->sensor_dir[2], -1.0f, 1.0f));
-        float s_az = atan2f(sat->sensor_dir[1], sat->sensor_dir[0]);
-        float max_delta = sat->max_slew_rate * env->dt;
-        if (max_delta < 1e-8f) max_delta = 1e-8f;
-        float inv_max_delta = 1.0f / max_delta;
         for (int k = 0; k < env->rso_top_k; k++) {
-            int rso_idx = env->topk_out_indices[k];
-            if (rso_idx < 0 || rso_idx >= env->num_rso) {
-                env->top_k_indices[a * env->rso_top_k + tokens_written] = -1;
-                tokens_written++;
+            int rso_idx = env->shortlist ? env->top_k_indices[a * env->rso_top_k + k] : ((k < env->num_rso) ? k : -1);
+            if (rso_idx < 0) {
+                env->top_k_indices[a * env->rso_top_k + k] = -1;
                 continue;
             }
             RSO* rso = &env->rsos[rso_idx];
-
-            // Store in top-K mapping
-            env->top_k_indices[a * env->rso_top_k + tokens_written] = rso_idx;
-
-            int base = env->rso_obs_offset + tokens_written * RSO_TOKEN_SIZE;
+            env->top_k_indices[a * env->rso_top_k + k] = rso_idx;
+            int base = env->rso_obs_offset + k * RSO_TOKEN_SIZE;
 
             // Relative position
             obs[base + 0] = tanhf((rso->pos[0] - sat->pos[0]) / env->obs_dist_norm);
@@ -2078,313 +1371,116 @@ static void compute_observations(OrbitalEyesSandbox* env) {
             obs[base + 4] = tanhf((rso->vel[1] - sat->vel[1]) / env->obs_vel_norm);
             obs[base + 5] = tanhf((rso->vel[2] - sat->vel[2]) / env->obs_vel_norm);
 
-            // Uncertainty (log-scaled to keep bounded) — evaluate anchors + growth
-            obs[base + 6] = tanhf(logf(1.0f + surrogate_u_r_now(rso, env) / env->obs_u_norm));
-            obs[base + 7] = tanhf(logf(1.0f + surrogate_u_t_now(rso, env) / env->obs_u_norm));
-            obs[base + 8] = tanhf(logf(1.0f + surrogate_u_n_now(rso, env) / env->obs_u_norm));
-            obs[base + 9] = tanhf(logf(1.0f + surrogate_sigma_vel_now(rso, env) / env->obs_u_vel_norm));
-
-            // Age (log-scaled then tanh-bounded)
+            // Sigmas and age, log-scaled
+            obs[base + 6] = tanhf(logf(1.0f + rso->u_r / env->obs_u_norm));
+            obs[base + 7] = tanhf(logf(1.0f + rso->u_t / env->obs_u_norm));
+            obs[base + 8] = tanhf(logf(1.0f + rso->u_n / env->obs_u_norm));
+            obs[base + 9] = tanhf(logf(1.0f + rso->sigma_vel / env->obs_u_vel_norm));
             obs[base + 10] = tanhf(logf(1.0f + rso->age / env->obs_age_norm));
 
-            // Size (normalised)
             obs[base + 11] = rso->size / 10.0f;
 
-            // Visibility: reuse cached reachability, add FOV check
+            // Inside the field of view (for the quality); the action stays selectable while the object is reachable
             float dx = rso->pos[0] - sat->pos[0];
             float dy = rso->pos[1] - sat->pos[1];
             float dz = rso->pos[2] - sat->pos[2];
             float dist = vec3_len(dx, dy, dz);
-            int reachable = env->reachable_flags[rso_idx];  // earth + range already checked
+            int reachable = env->reachable_flags[rso_idx];
             int visible = reachable;
-
-            // FOV check
             if (visible && dist > 1e-6f) {
                 float dot = (dx * sat->sensor_dir[0] + dy * sat->sensor_dir[1]
                            + dz * sat->sensor_dir[2]) / dist;
                 if (dot < fov_cos) visible = 0;
             }
-            // Action feasibility excludes Earth-blocked and out-of-range RSOs,
-            // while still allowing the sensor to slew toward a reachable target
-            // that is not yet inside its current FoV. Keep this meaning identical
-            // for fixed slots and dynamic top-K so OOD comparisons change only
-            // candidate identity/order, not the available action set.
             obs[base + 12] = (float)reachable;
 
-            // Observation quality (when quality_mode>0) or angular proximity to boresight
+            // measurement quality inside the field of view, 0 outside
             float quality = visible ? compute_obs_quality(env, sat->pos, sat->sensor_dir,
                                                           rso->pos, rso->size) : 0.0f;
-            if (env->quality_mode == 0 && dist > 1e-6f) {
-                // Angular distance from boresight, normalized by FOV
-                float dot_val = (dx * sat->sensor_dir[0] + dy * sat->sensor_dir[1]
-                               + dz * sat->sensor_dir[2]) / dist;
-                dot_val = clampf(dot_val, -1.0f, 1.0f);
-                float ang_dist = acosf(dot_val);  // [0, PI]
-                obs[base + 13] = clampf(1.0f - ang_dist / PI, 0.0f, 1.0f);
-            } else {
-                obs[base + 13] = quality;
-            }
+            obs[base + 13] = quality;
 
-            // was_my_target: 1.0 if this RSO was the one I selected last step
-            // For step 0: last_action = 0, so compare against previous top_k mapping
-            // We compare the global RSO index against what was at last_action in prev top_k
-            obs[base + 14] = 0.0f;  // Default, set below
+            obs[base + 14] = 0.0f;  // selected at the last step, set by set_was_my_target
 
-            // steps_since_i_observed (normalised)
+            // steps since this sensor measured it, and sensors that measured it at the last step
             int sso = env->steps_since_observed[a * env->num_rso + rso_idx];
             obs[base + 15] = (sso < 0) ? -1.0f
                            : clampf((float)sso / env->obs_age_norm, 0.0f, 1.0f);
-
-            // num_agents_observing (normalised by num_agents)
             obs[base + 16] = (float)rso->num_agents_observing / (float)env->num_agents;
 
-            // ── Angular direction from sensor boresight to RSO (delta_az, delta_el) ──
-            // These give the policy a direct signal for continuous control
-            // without needing to learn atan2/asin from Cartesian positions.
-            {
-                // Current sensor direction in spherical
-                float s_el = asinf(clampf(sat->sensor_dir[2], -1.0f, 1.0f));
-                float s_az = atan2f(sat->sensor_dir[1], sat->sensor_dir[0]);
-
-                // RSO direction from satellite in spherical
-                // (reuse dx, dy, dz already computed above)
-                float r_dir_x = dx, r_dir_y = dy, r_dir_z = dz;
-                float r_dist_for_dir = dist;
-                if (r_dist_for_dir < 1e-6f) r_dist_for_dir = 1e-6f;
-                r_dir_x /= r_dist_for_dir;
-                r_dir_y /= r_dist_for_dir;
-                r_dir_z /= r_dist_for_dir;
-
-                float r_el = asinf(clampf(r_dir_z, -1.0f, 1.0f));
-                float r_az = atan2f(r_dir_y, r_dir_x);
-
-                // Delta angles
-                float d_az = r_az - s_az;
-                // Wrap to [-π, π]
-                if (d_az > PI) d_az -= 2.0f * PI;
-                if (d_az < -PI) d_az += 2.0f * PI;
-                float d_el = r_el - s_el;
-
-                // Normalize by max single-step slew (max_slew_rate * dt)
-                // so ±1 = reachable in one step
-                float max_delta = sat->max_slew_rate * env->dt;
-                if (max_delta < 1e-8f) max_delta = 1e-8f;
-
-                obs[base + 17] = clampf(d_az / max_delta, -3.0f, 3.0f) / 3.0f;  // [-1, 1]
-                obs[base + 18] = clampf(d_el / max_delta, -3.0f, 3.0f) / 3.0f;  // [-1, 1]
-            }
-
-            tokens_written++;
-        }
-
-        // Zero-pad remaining top-K slots
-        for (int k = tokens_written; k < env->rso_top_k; k++) {
-            env->top_k_indices[a * env->rso_top_k + k] = -1;  // invalid
+            // time to acquire and expected gain of one measurement
+            float e, t;
+            candidate_physics(env, sat, rso, &e, &t);
+            obs[base + 17] = tanhf(t / 60.0f);
+            obs[base + 18] = tanhf(logf(1.0f + e / env->obs_u_norm));
         }
     }
 }
 
-// ─── Set was_my_target flags (called after observation building) ───
-// For discrete mode: marks the RSO that was selected last step.
-// For continuous mode: marks the RSO closest to the sensor boresight in the top-K.
+// Token slot 14: the object this sensor selected at the last step
 static void set_was_my_target(OrbitalEyesSandbox* env) {
     for (int a = 0; a < env->num_agents; a++) {
         Satellite* sat = &env->satellites[a];
+        int prev_global_rso = -1;
+        if (env->tick > 0) {
+            prev_global_rso = sat->last_action;
+        }
 
-        if (env->action_mode == 0) {
-            // Discrete: mark the RSO that was explicitly targeted last step
-            int prev_global_rso = -1;
-            if (env->tick > 0) {
-                prev_global_rso = sat->last_action;  // stores global RSO index
-            }
-
-            for (int k = 0; k < env->rso_top_k; k++) {
-                int global_idx = env->top_k_indices[a * env->rso_top_k + k];
-                if (global_idx < 0) continue;
-                float* obs = env->observations + a * env->obs_size;
-                int base = env->rso_obs_offset + k * RSO_TOKEN_SIZE;
-                obs[base + 14] = (global_idx == prev_global_rso) ? 1.0f : 0.0f;
-            }
-        } else {
-            // Continuous: mark the RSO closest to boresight among top-K
-            float best_dot = -2.0f;
-            int best_k = -1;
-            for (int k = 0; k < env->rso_top_k; k++) {
-                int global_idx = env->top_k_indices[a * env->rso_top_k + k];
-                if (global_idx < 0) continue;
-                RSO* rso = &env->rsos[global_idx];
-                float dx = rso->pos[0] - sat->pos[0];
-                float dy = rso->pos[1] - sat->pos[1];
-                float dz = rso->pos[2] - sat->pos[2];
-                float dist = vec3_len(dx, dy, dz);
-                if (dist < 1e-6f) continue;
-                float dot = (dx * sat->sensor_dir[0] + dy * sat->sensor_dir[1]
-                           + dz * sat->sensor_dir[2]) / dist;
-                if (dot > best_dot) {
-                    best_dot = dot;
-                    best_k = k;
-                }
-            }
-
-            for (int k = 0; k < env->rso_top_k; k++) {
-                int global_idx = env->top_k_indices[a * env->rso_top_k + k];
-                if (global_idx < 0) continue;
-                float* obs = env->observations + a * env->obs_size;
-                int base = env->rso_obs_offset + k * RSO_TOKEN_SIZE;
-                obs[base + 14] = (k == best_k) ? 1.0f : 0.0f;
-            }
+        for (int k = 0; k < env->rso_top_k; k++) {
+            int global_idx = env->top_k_indices[a * env->rso_top_k + k];
+            if (global_idx < 0) continue;
+            float* obs = env->observations + a * env->obs_size;
+            int base = env->rso_obs_offset + k * RSO_TOKEN_SIZE;
+            obs[base + 14] = (global_idx == prev_global_rso) ? 1.0f : 0.0f;
         }
     }
 }
 
-// ─── Step ───
 void c_step(OrbitalEyesSandbox* env) {
-    PROF_START(total_step);
     env->tick++;
     env->epoch_time += env->dt;
 
-    // Zero rewards
     memset(env->rewards, 0, env->num_agents * sizeof(float));
     memset(env->terminals, 0, env->num_agents * sizeof(unsigned char));
 
-    // ── 1. Update satellite and RSO positions from orbital mechanics ──
-    PROF_START(propagation);
-    if (env->propagation_mode == 0) {
-        // No J2 secular drift: RAAN/omega constant, so the perifocal→ECI basis
-        // is an episode-invariant cached at reset. Fast path.
-        for (int i = 0; i < env->num_agents; i++) {
-            Satellite* s = &env->satellites[i];
-            if (env->ground_sensor) {
-                set_ground_sensor_state(env, s, 0);
-                continue;
-            }
-            propagate_cached_rot(
-                s->oe_a, s->oe_e, s->oe_M0, env->epoch_time,
-                s->oe_n, s->oe_sqrt_mu_a, s->oe_sqrt_1_e2,
-                s->oe_Px, s->oe_Py, s->oe_Pz, s->oe_Qx, s->oe_Qy, s->oe_Qz,
-                &s->pos[0], &s->pos[1], &s->pos[2],
-                &s->vel[0], &s->vel[1], &s->vel[2]);
-        }
-        for (int i = 0; i < env->num_rso; i++) {
-            RSO* r = &env->rsos[i];
-            propagate_cached_rot(
-                r->oe_a, r->oe_e, r->oe_M0, env->epoch_time,
-                r->oe_n, r->oe_sqrt_mu_a, r->oe_sqrt_1_e2,
-                r->oe_Px, r->oe_Py, r->oe_Pz, r->oe_Qx, r->oe_Qy, r->oe_Qz,
-                &r->pos[0], &r->pos[1], &r->pos[2],
-                &r->vel[0], &r->vel[1], &r->vel[2]);
-        }
-    } else {
-        // J2 secular drift active: RAAN/omega evolve, recompute rotation each step.
-        for (int i = 0; i < env->num_agents; i++) {
-            Satellite* s = &env->satellites[i];
-            if (env->ground_sensor) {
-                set_ground_sensor_state(env, s, 0);
-                continue;
-            }
-            propagate_cached(
-                s->oe_a, s->oe_e, s->oe_raan, s->oe_omega, s->oe_M0,
-                env->epoch_time,
-                s->oe_n, s->oe_sqrt_mu_a, s->oe_sqrt_1_e2,
-                s->oe_cos_inc, s->oe_sin_inc,
-                s->oe_raan_dot, s->oe_omega_dot,
-                &s->pos[0], &s->pos[1], &s->pos[2],
-                &s->vel[0], &s->vel[1], &s->vel[2]);
-        }
-
-        for (int i = 0; i < env->num_rso; i++) {
-            RSO* r = &env->rsos[i];
-            propagate_cached(
-                r->oe_a, r->oe_e, r->oe_raan, r->oe_omega, r->oe_M0,
-                env->epoch_time,
-                r->oe_n, r->oe_sqrt_mu_a, r->oe_sqrt_1_e2,
-                r->oe_cos_inc, r->oe_sin_inc,
-                r->oe_raan_dot, r->oe_omega_dot,
-                &r->pos[0], &r->pos[1], &r->pos[2],
-                &r->vel[0], &r->vel[1], &r->vel[2]);
-        }
+    // 1. Motion: the sensors stay at their site, the objects follow their Keplerian orbits
+    for (int i = 0; i < env->num_agents; i++) {
+        set_ground_sensor_state(env, &env->satellites[i], 0);
     }
-    PROF_END(env, propagation);
+    for (int i = 0; i < env->num_rso; i++) {
+        RSO* r = &env->rsos[i];
+        propagate_cached_rot(
+            r->oe_a, r->oe_e, r->oe_M0, env->epoch_time,
+            r->oe_n, r->oe_sqrt_mu_a, r->oe_sqrt_1_e2,
+            r->oe_Px, r->oe_Py, r->oe_Pz, r->oe_Qx, r->oe_Qy, r->oe_Qz,
+            &r->pos[0], &r->pos[1], &r->pos[2],
+            &r->vel[0], &r->vel[1], &r->vel[2]);
+    }
 
-    // ── 2. Process actions: update sensor pointing ──
-    PROF_START(actions);
+    // 2. Actions: slot k slews towards object k, action K holds the pointing
     for (int a = 0; a < env->num_agents; a++) {
         Satellite* sat = &env->satellites[a];
+        int action = env->actions[a];
+        action = clampi(action, 0, env->rso_top_k);
+        sat->last_action_idx = action;
+        int global_rso = (action < env->rso_top_k) ? env->top_k_indices[a * env->rso_top_k + action] : -1;
+        // holding also clears the previous target marker
+        sat->last_action = -1;
+        if (global_rso >= 0 && global_rso < env->num_rso) {
+            RSO* target_rso = &env->rsos[global_rso];
+            float target_dir[3];
+            target_dir[0] = target_rso->pos[0] - sat->pos[0];
+            target_dir[1] = target_rso->pos[1] - sat->pos[1];
+            target_dir[2] = target_rso->pos[2] - sat->pos[2];
+            vec3_normalize(&target_dir[0], &target_dir[1], &target_dir[2]);
 
-        // Save pre-action sensor direction for control cost
-        sat->prev_sensor_dir[0] = sat->sensor_dir[0];
-        sat->prev_sensor_dir[1] = sat->sensor_dir[1];
-        sat->prev_sensor_dir[2] = sat->sensor_dir[2];
-
-        if (env->action_mode == 0) {
-            // Discrete: agent selects index into top-K
-            int action = env->actions[a];
-            // Actions [0, K) select an RSO; action K means hold pointing.
-            action = clampi(action, 0, env->rso_top_k);
-            sat->last_action_idx = action;  // K is the explicit no-op action
-
-            // Default: decode the discrete action into a global RSO via the
-            // per-agent top-K map. When the benchmark enables reachable-set
-            // access for classical baselines, a global target index is injected
-            // directly (bypassing the top-K shortlist). Never active for the NN.
-            int global_rso;
-            if (env->external_target_active) {
-                global_rso = env->external_targets[a];
-            } else if (action < env->rso_top_k) {
-                global_rso = env->top_k_indices[a * env->rso_top_k + action];
-            } else {
-                global_rso = -1;  // explicit no-op
-            }
-            // Holding also clears the previous target marker.
-            sat->last_action = -1;
-            if (global_rso >= 0 && global_rso < env->num_rso) {
-                // Slew toward selected RSO
-                RSO* target_rso = &env->rsos[global_rso];
-                float target_dir[3];
-                target_dir[0] = target_rso->pos[0] - sat->pos[0];
-                target_dir[1] = target_rso->pos[1] - sat->pos[1];
-                target_dir[2] = target_rso->pos[2] - sat->pos[2];
-                vec3_normalize(&target_dir[0], &target_dir[1], &target_dir[2]);
-
-                slew_sensor(sat->sensor_dir, target_dir,
-                           sat->max_slew_rate, env->dt);
-
-                // Store resolved global RSO index as last_action for was_my_target
-                sat->last_action = global_rso;
-            }
-            // else: padded slot — no-op, keep current pointing
-        } else {
-            // Continuous: delta azimuth/elevation in [-1,1]
-            float* act = (float*)env->actions + a * 2;
-            float a0 = clampf(act[0], -1.0f, 1.0f);
-            float a1 = clampf(act[1], -1.0f, 1.0f);
-            float d_az = a0 * sat->max_slew_rate * env->dt;
-            float d_el = a1 * sat->max_slew_rate * env->dt;
-
-            // Convert current direction to spherical
-            float r_len = vec3_len(sat->sensor_dir[0], sat->sensor_dir[1], sat->sensor_dir[2]);
-            float el = asinf(clampf(sat->sensor_dir[2] / r_len, -1.0f, 1.0f));
-            float az = atan2f(sat->sensor_dir[1], sat->sensor_dir[0]);
-
-            az += d_az;
-            el = clampf(el + d_el, -PI / 2.0f + 0.01f, PI / 2.0f - 0.01f);
-
-            sat->sensor_dir[0] = cosf(el) * cosf(az);
-            sat->sensor_dir[1] = cosf(el) * sinf(az);
-            sat->sensor_dir[2] = sinf(el);
-
-            sat->last_delta[0] = a0;
-            sat->last_delta[1] = a1;
+            slew_sensor(sat->sensor_dir, target_dir,
+                       sat->max_slew_rate, env->dt);
+            sat->last_action = global_rso;
         }
     }
-    PROF_END(env, actions);
 
-    // ── 3. Determine observations and accumulate uncertainty reductions ──
-    PROF_START(observation_det);
-    // Zero the reduction buffer
-    memset(env->reduction_buffer, 0, env->num_rso * 4 * sizeof(float));
-
-    // Reset num_agents_observing
+    // 3. Measurements: the selected object, if it is inside the field of view, unblocked and within range
+    memset(env->reduction_buffer, 0, env->num_rso * 3 * sizeof(float));
     for (int i = 0; i < env->num_rso; i++) {
         env->rsos[i].num_agents_observing = 0;
     }
@@ -2395,430 +1491,129 @@ void c_step(OrbitalEyesSandbox* env) {
     for (int a = 0; a < env->num_agents; a++) {
         Satellite* sat = &env->satellites[a];
         int agent_observed_any = 0;
+        int global_rso = sat->last_action;
+        if (global_rso >= 0 && global_rso < env->num_rso) {
+            RSO* rso = &env->rsos[global_rso];
 
-        if (env->action_mode == 0 && !env->enable_fov_obs) {
-            // Discrete: only the selected RSO is observed (if visible)
-            int global_rso = sat->last_action;
-            if (global_rso >= 0 && global_rso < env->num_rso) {
-                RSO* rso = &env->rsos[global_rso];
+            float dx = rso->pos[0] - sat->pos[0];
+            float dy = rso->pos[1] - sat->pos[1];
+            float dz = rso->pos[2] - sat->pos[2];
+            float dist = vec3_len(dx, dy, dz);
+            int visible = 1;
 
-                // Check visibility
-                float dx = rso->pos[0] - sat->pos[0];
-                float dy = rso->pos[1] - sat->pos[1];
-                float dz = rso->pos[2] - sat->pos[2];
-                float dist = vec3_len(dx, dy, dz);
-                int visible = 1;
-
-                if (dist > 1e-6f) {
-                    float dot = (dx * sat->sensor_dir[0] + dy * sat->sensor_dir[1]
-                               + dz * sat->sensor_dir[2]) / dist;
-                    if (dot < fov_cos) visible = 0;
-                }
-                if (visible && env->enable_earth_mask) {
-                    if (earth_occluded(sat->pos, rso->pos)) visible = 0;
-                }
-                if (visible && env->enable_range_mask) {
-                    if (dist > env->max_obs_range) visible = 0;
-                }
-
-                if (visible) {
-                    float quality = compute_obs_quality(env, sat->pos, sat->sensor_dir,
-                                                       rso->pos, rso->size);
-                    // Accumulate reduction
-                    env->reduction_buffer[global_rso * 4 + 0] += env->alpha_r * quality;
-                    env->reduction_buffer[global_rso * 4 + 1] += env->alpha_t * quality;
-                    env->reduction_buffer[global_rso * 4 + 2] += env->alpha_n * quality;
-                    env->reduction_buffer[global_rso * 4 + 3] += env->alpha_vel * quality;
-
-                    rso->num_agents_observing++;
-                    env->steps_since_observed[a * env->num_rso + global_rso] = 0;
-                    total_observations++;
-                    agent_observed_any = 1;
-                }
+            if (dist > 1e-6f) {
+                float dot = (dx * sat->sensor_dir[0] + dy * sat->sensor_dir[1]
+                           + dz * sat->sensor_dir[2]) / dist;
+                if (dot < fov_cos) visible = 0;
             }
-        } else {
-            // Continuous: all RSOs within FOV are observed
-            for (int r = 0; r < env->num_rso; r++) {
-                RSO* rso = &env->rsos[r];
+            if (visible && env->enable_earth_mask) {
+                if (earth_occluded(sat->pos, rso->pos)) visible = 0;
+            }
+            if (visible && env->enable_range_mask) {
+                if (dist > env->max_obs_range) visible = 0;
+            }
 
-                float dx = rso->pos[0] - sat->pos[0];
-                float dy = rso->pos[1] - sat->pos[1];
-                float dz = rso->pos[2] - sat->pos[2];
-                float dist = vec3_len(dx, dy, dz);
-                int visible = 1;
+            if (visible) {
+                float quality = compute_obs_quality(env, sat->pos, sat->sensor_dir,
+                                                   rso->pos, rso->size);
+                env->reduction_buffer[global_rso * 3 + 0] += env->alpha_r * quality;
+                env->reduction_buffer[global_rso * 3 + 1] += env->alpha_t * quality;
+                env->reduction_buffer[global_rso * 3 + 2] += env->alpha_n * quality;
 
-                if (dist > 1e-6f) {
-                    float dot = (dx * sat->sensor_dir[0] + dy * sat->sensor_dir[1]
-                               + dz * sat->sensor_dir[2]) / dist;
-                    if (dot < fov_cos) visible = 0;
-                }
-                if (visible && env->enable_earth_mask) {
-                    if (earth_occluded(sat->pos, rso->pos)) visible = 0;
-                }
-                if (visible && env->enable_range_mask) {
-                    if (dist > env->max_obs_range) visible = 0;
-                }
-
-                if (visible) {
-                    float quality = compute_obs_quality(env, sat->pos, sat->sensor_dir,
-                                                       rso->pos, rso->size);
-                    env->reduction_buffer[r * 4 + 0] += env->alpha_r * quality;
-                    env->reduction_buffer[r * 4 + 1] += env->alpha_t * quality;
-                    env->reduction_buffer[r * 4 + 2] += env->alpha_n * quality;
-                    env->reduction_buffer[r * 4 + 3] += env->alpha_vel * quality;
-
-                    rso->num_agents_observing++;
-                    env->steps_since_observed[a * env->num_rso + r] = 0;
-                    total_observations++;
-                    agent_observed_any = 1;
-                }
+                rso->num_agents_observing++;
+                env->steps_since_observed[a * env->num_rso + global_rso] = 0;
+                total_observations++;
+                agent_observed_any = 1;
             }
         }
-
-        // Store whether this agent observed anything this step
         sat->observed_any = agent_observed_any;
     }
-    PROF_END(env, observation_det);
 
-    // ── 4. Apply uncertainty dynamics (visibility-gated, lazy anchors) ──
-    //
-    // Anchor semantics:
-    //   r->u_{r,t,n}      = value at last observation event
-    //   r->sigma_vel      = velocity uncertainty at last obs
-    //   r->u_anchor_sum   = cached sum of position anchors
-    //   r->age            = time since that anchor was set
-    //
-    // For NOT-observed RSOs we do nothing but bump `age`. Consumers that need
-    // the current value call surrogate_*_now(rso, env), which evaluates the
-    // closed form on the fly. For OBSERVED RSOs we:
-    //   1. compute current value at age = age + dt
-    //   2. apply the reduction (additive or multiplicative)
-    //   3. clamp to floor, store back as the new anchor, recompute sum
-    //   4. reset age = 0
-    PROF_START(uncertainty);
+    // 4. Filter: predict every covariance one step, update the measured ones. The quality summed over the
+    // sensors sets the measurement noise.
     float mean_age = 0.0f;
     for (int i = 0; i < env->num_rso; i++) {
         RSO* r = &env->rsos[i];
 
-        float red_r = env->reduction_buffer[i * 4 + 0];
-        float red_t = env->reduction_buffer[i * 4 + 1];
-        float red_n = env->reduction_buffer[i * 4 + 2];
-        float red_v = env->reduction_buffer[i * 4 + 3];
+        float red_r = env->reduction_buffer[i * 3 + 0];
+        float red_t = env->reduction_buffer[i * 3 + 1];
+        float red_n = env->reduction_buffer[i * 3 + 2];
 
-        if (env->uncertainty_mode == 2) {
-            ekf_predict_fixed_dt_order2(r->P, r->pos, env->ekf_sigma_a, env->dt);
-            if (red_r > 0.0f || red_t > 0.0f || red_n > 0.0f) {
-                float q_eff = red_r / fmaxf(env->alpha_r, 1e-12f);
-                if (q_eff < 0.05f) q_eff = 0.05f;
-                ekf_update_position(r->P, env->ekf_meas_sigma / q_eff);
-                r->age = 0.0f;
-            } else {
-                r->age += env->dt;
-            }
-            ekf_sync_rso_uncertainty(r, env);
-            mean_age += r->age;
-            continue;
-        }
-
+        ekf_predict_fixed_dt_order2(r->P, r->pos, env->ekf_sigma_a, env->dt);
         if (red_r > 0.0f || red_t > 0.0f || red_n > 0.0f) {
-            // ── Observed this step: catch up to NOW, then reduce ──
-            float dt_unseen = r->age + env->dt;
-
-            if (env->uncertainty_mode == 1) {
-                // ── Hybrid EKF + surrogate: run the real EKF at this edge ──
-                // Effective summed quality across observers (red_r = Σ α_r·q_i).
-                float q_eff = red_r / fmaxf(env->alpha_r, 1e-12f);
-                if (q_eff < 0.05f) q_eff = 0.05f;            // floor
-                float meas_sigma = env->ekf_meas_sigma / q_eff;
-
-                // ── Surrogate prior at NOW (physical uncertainty model) ──
-                // A measurement can only *reduce* uncertainty, so this is a hard
-                // upper bound on any sane post-update EKF sigma. Used by the
-                // fresh-anchor re-init below and by the divergence guard.
-                float age_now = r->age + env->dt;
-                float ur_now = r->u_r + (env->growth_a_r + 0.5f * env->growth_b_r * age_now) * age_now;
-                float ut_now = r->u_t + (env->growth_a_t + 0.5f * env->growth_b_t * age_now) * age_now;
-                float un_now = r->u_n + (env->growth_a_n + 0.5f * env->growth_b_n * age_now) * age_now;
-                ur_now = fmaxf(ur_now, env->u_min_r);
-                ut_now = fmaxf(ut_now, env->u_min_t);
-                un_now = fmaxf(un_now, env->u_min_n);
-                float sv_now = r->sigma_vel + (env->growth_mode >= 1 ? env->k_v * age_now : 0.0f);
-                sv_now = fmaxf(sv_now, env->vel_u_min);
-
-                if (!r->ekf_anchor_fresh) {
-                    // ── First observation this episode ──
-                    // The prior P was built from the catalog (age_init) state.
-                    // Propagating a large prior P over a multi-orbit gap causes
-                    // Riccati blow-up (gravity-gradient cross-coupling makes P
-                    // non-PD after a few substeps). But for a large prior the
-                    // measurement dominates regardless, so we skip propagation:
-                    // re-init P from the current SURROGATE uncertainty (which
-                    // carries the prior correctly via anchor+age growth) then
-                    // apply the measurement update directly.
-                    ekf_init_P(r->P, r->pos, r->vel, ur_now, ut_now, un_now, sv_now);
-                    ekf_update_position(r->P, meas_sigma);
-                    r->ekf_anchor_fresh = 1;
-                } else {
-                    // ── Intra-episode gap: P is small (last update gave ~meas_sigma) ──
-                    // Safe to substep-propagate with re-linearisation.
-                    int n_sub = 1;
-                    if (env->ekf_max_substep_dt > 0.0f
-                            && dt_unseen > env->ekf_max_substep_dt) {
-                        n_sub = (int)ceilf(dt_unseen / env->ekf_max_substep_dt);
-                        if (n_sub < 1) n_sub = 1;
-                    }
-                    float dt_sub = dt_unseen / (float)n_sub;
-                    // Gap spans [t_start, epoch_time]; march forward, recomputing
-                    // F at each sub-step midpoint along the Keplerian arc.
-                    float t_start = env->epoch_time - dt_unseen;
-                    float F[36], Phi[36];
-                    for (int s = 0; s < n_sub; s++) {
-                        float t_mid = t_start + ((float)s + 0.5f) * dt_sub;
-                        float rx, ry, rz, vx, vy, vz;
-                        propagate_cached(
-                            r->oe_a, r->oe_e, r->oe_raan, r->oe_omega, r->oe_M0,
-                            t_mid,
-                            r->oe_n, r->oe_sqrt_mu_a, r->oe_sqrt_1_e2,
-                            r->oe_cos_inc, r->oe_sin_inc,
-                            r->oe_raan_dot, r->oe_omega_dot,
-                            &rx, &ry, &rz, &vx, &vy, &vz);
-                        float r_mid[3] = {rx, ry, rz};
-                        ekf_dynamics_jacobian(r_mid, F);
-                        ekf_state_transition(F, dt_sub, Phi);
-                        ekf_propagate_P(r->P, Phi, env->ekf_sigma_a, dt_sub);
-                    }
-                    ekf_update_position(r->P, meas_sigma);
-                }
-
-                float sig_r, sig_t, sig_n, sig_v;
-                ekf_rtn_sigmas(r->P, r->pos, r->vel,
-                               &sig_r, &sig_t, &sig_n, &sig_v);
-                // ── EKF divergence guard ──
-                // In fp32 the Joseph update can lose positive-definiteness when
-                // the same RSO is observed repeatedly with a precise measurement
-                // (position/velocity dynamic range + dynamics-induced cross-
-                // covariance), making P non-PD and causing runaway growth. A
-                // measurement can never make the estimate worse than the prior,
-                // so if any position-axis sigma exceeds the surrogate prior the
-                // filter has diverged numerically. Rebuild P from the surrogate
-                // prior (well-conditioned, identical to the fresh-anchor path)
-                // and re-apply the measurement.
-                if (sig_r > ur_now || sig_t > ut_now || sig_n > un_now) {
-                    ekf_init_P(r->P, r->pos, r->vel, ur_now, ut_now, un_now, sv_now);
-                    ekf_update_position(r->P, meas_sigma);
-                    ekf_rtn_sigmas(r->P, r->pos, r->vel,
-                                   &sig_r, &sig_t, &sig_n, &sig_v);
-                }
-                // Optional hard clamp to bound worst-case spikes.
-                if (env->ekf_sigma_max > 0.0f) {
-                    float smax = env->ekf_sigma_max;
-                    sig_r = fminf(sig_r, smax);
-                    sig_t = fminf(sig_t, smax);
-                    sig_n = fminf(sig_n, smax);
-                    sig_v = fminf(sig_v, smax * 1e-3f);
-                }
-                r->u_r = fmaxf(env->u_min_r, sig_r);
-                r->u_t = fmaxf(env->u_min_t, sig_t);
-                r->u_n = fmaxf(env->u_min_n, sig_n);
-                r->sigma_vel = fmaxf(env->vel_u_min, sig_v);
-            } else {
-                // ── Surrogate only: existing additive/multiplicative path ──
-                // Advance age so the closed form evaluates at end-of-step.
-                r->age = dt_unseen;
-                float u_r_now = surrogate_u_r_now(r, env);
-                float u_t_now = surrogate_u_t_now(r, env);
-                float u_n_now = surrogate_u_n_now(r, env);
-                float sv_now  = surrogate_sigma_vel_now(r, env);
-
-                if (env->reduction_mode == 0) {
-                    r->u_r = fmaxf(env->u_min_r, u_r_now - red_r);
-                    r->u_t = fmaxf(env->u_min_t, u_t_now - red_t);
-                    r->u_n = fmaxf(env->u_min_n, u_n_now - red_n);
-                    r->sigma_vel = fmaxf(env->vel_u_min, sv_now - red_v);
-                } else {
-                    float factor_r = fmaxf(0.0f, 1.0f - red_r);
-                    float factor_t = fmaxf(0.0f, 1.0f - red_t);
-                    float factor_n = fmaxf(0.0f, 1.0f - red_n);
-                    r->u_r = fmaxf(env->u_min_r, u_r_now * factor_r);
-                    r->u_t = fmaxf(env->u_min_t, u_t_now * factor_t);
-                    r->u_n = fmaxf(env->u_min_n, u_n_now * factor_n);
-                    r->sigma_vel = fmaxf(env->vel_u_min,
-                        sv_now * fmaxf(0.0f, 1.0f - red_v));
-                }
-            }
-            r->u_anchor_sum = r->u_r + r->u_t + r->u_n;
+            float q_eff = red_r / fmaxf(env->alpha_r, 1e-12f);
+            if (q_eff < 0.05f) q_eff = 0.05f;
+            ekf_update_position(r->P, env->ekf_meas_sigma / q_eff);
             r->age = 0.0f;
         } else {
-            // ── Not observed: just accumulate age. No growth math here. ──
             r->age += env->dt;
         }
+        ekf_sync_rso_uncertainty(r, env);
         mean_age += r->age;
     }
 
-    // Increment steps_since_observed for all agent-RSO pairs (except those reset to 0 above)
+    // a pair measured at this step was set to 0 above and counts 1 after this
     for (int i = 0; i < env->num_agents * env->num_rso; i++) {
         if (env->steps_since_observed[i] >= 0) {
             env->steps_since_observed[i]++;
         }
-        // Reset the ones that were set to 0 this step (they were incremented to 1)
-        // Actually, we set to 0 during observation determination, then increment here
-        // to 1, which is correct: "1 step since last observation"
     }
 
-    PROF_END(env, uncertainty);
-
-    // ── 5. Compute reward ──
-    PROF_START(reward);
-    float r_direct;
-
-    float reward_badness_curr = 0.0f;
-    if (env->reward_mode == 1) {
-        // ── Level-based reward: smooth, progressive ──
-        // r = 1 - mean_U / U_ref
-        // At reset (mean_U = U_ref): r = 0
-        // As uncertainty decreases: r increases toward 1
-        // Smooth, no threshold jumps, naturally asymptotes.
-        float sum_U = 0.0f;
-        for (int i = 0; i < env->num_rso; i++) {
-            sum_U += surrogate_u_sum_now(&env->rsos[i], env);
-        }
-        float mean_U = sum_U / (float)env->num_rso;
-        r_direct = 1.0f - mean_U / env->U_ref;
-    } else if (env->reward_mode == 2 || env->reward_mode == 3) {
-        // ── Risk-aware catalogue reward ──
-        // Mode 2 is potential-only: reward reductions in catalogue badness.
-        // Mode 3 adds a dense level term, rewarding every step spent with a
-        // catalogue healthier than the episode's initial catalogue. This gives
-        // PPO a stronger signal than a nearly telescoping potential alone.
-        reward_badness_curr = compute_catalogue_badness(env, NULL, NULL);
-        r_direct = env->reward_delta_scale * (env->badness_prev - reward_badness_curr);
-        if (env->reward_mode == 3) {
-            float level = 1.0f - reward_badness_curr / fmaxf(env->badness_initial, 1e-6f);
-            r_direct += env->reward_level_scale * level;
-        }
-        env->badness_prev = reward_badness_curr;
-    } else if (env->reward_mode == 4) {
-        // Tail-sensitive risk reward: emphasize the worst tail and outlier.
-        reward_badness_curr = compute_tail_sensitive_badness(env);
-        r_direct = env->reward_delta_scale * (env->badness_prev - reward_badness_curr);
-        float level = 1.0f - reward_badness_curr / fmaxf(env->badness_initial, 1e-6f);
-        r_direct += env->reward_level_scale * level;
-        env->badness_prev = reward_badness_curr;
-    } else if (env->reward_mode == 5) {
-        // Fixed-target precision reward: no per-episode normalization.
-        reward_badness_curr = compute_precision_badness(env);
-        r_direct = env->reward_delta_scale
-                  * (env->badness_prev - reward_badness_curr);
-        r_direct += env->reward_level_scale
-                  * (precision_goal_badness(env) - reward_badness_curr);
-        // Give a bounded positive signal for entering and maintaining the
-        // difficult fine max-U regime. This is deliberately independent of
-        // the coarse badness scale so the reward cannot grow with U.
-        if (env->reward_fine_bonus_scale > 0.0f) {
-            r_direct += env->reward_fine_bonus_scale
-                      * compute_fine_max_score(env);
-        }
-        if (env->reward_fine_mean_bonus_scale > 0.0f) {
-            r_direct += env->reward_fine_mean_bonus_scale
-                      * compute_fine_mean_score(env);
-        }
-        env->badness_prev = reward_badness_curr;
-    } else if (env->reward_mode == 0) {
-        // ── Mode 0: original delta-J reward ──
-        float J_curr = compute_population_objective(env);
-        r_direct = (env->J_prev - J_curr + env->reward_baseline)
-                 / env->reward_scale;
-        env->J_prev = J_curr;
-    } else {
-        // Unknown reward mode: fail closed instead of silently using delta-J.
-        r_direct = 0.0f;
+    {
+        double su = 0.0;
+        for (int i = 0; i < env->num_rso; i++) su += env->rsos[i].u_sum;
+        env->u_mean_accum += su / (double)env->num_rso;
     }
+
+    // 5. Reward: drop and level of the badness, plus the bounded fine-regime bonuses, clipped, shared by the team
+    float reward_badness_curr = compute_precision_badness(env);
+    float r_direct = env->reward_delta_scale
+              * (env->badness_prev - reward_badness_curr);
+    r_direct += env->reward_level_scale
+              * (precision_goal_badness(env) - reward_badness_curr);
+    if (env->reward_fine_bonus_scale > 0.0f) {
+        r_direct += env->reward_fine_bonus_scale
+                  * compute_fine_max_score(env);
+    }
+    if (env->reward_fine_mean_bonus_scale > 0.0f) {
+        r_direct += env->reward_fine_mean_bonus_scale
+                  * compute_fine_mean_score(env);
+    }
+    env->badness_prev = reward_badness_curr;
 
     int done = (env->tick >= env->max_steps);
-    if (done && (env->reward_mode == 2 || env->reward_mode == 3 || env->reward_mode == 4 || env->reward_mode == 5)
-            && env->reward_terminal_bonus != 0.0f) {
-        if (reward_badness_curr <= 0.0f) {
-            if (env->reward_mode == 4) {
-                reward_badness_curr = compute_tail_sensitive_badness(env);
-            } else if (env->reward_mode == 5) {
-                reward_badness_curr = compute_precision_badness(env);
-            } else {
-                reward_badness_curr = compute_catalogue_badness(env, NULL, NULL);
-            }
-        }
-        if (env->reward_mode == 5) {
-            r_direct += env->reward_terminal_bonus
-                      * (precision_goal_badness(env) - reward_badness_curr);
-        } else {
-            r_direct += env->reward_terminal_bonus
-                      * (1.0f - reward_badness_curr / fmaxf(env->badness_initial, 1e-6f));
-        }
-    }
-
-    // Clamp the per-step reward below to keep the episode return bounded. The
-    // level reward is already bounded above by 1; without a floor a handful of
-    // high-uncertainty (e.g. long-unobserved) RSOs can drive mean_U ≫ U_ref and
-    // produce large-magnitude negative rewards that destabilise the value
-    // function early in training. 0 = disabled (legacy behaviour).
     if (env->reward_clip_min < 0.0f && r_direct < env->reward_clip_min) {
         r_direct = env->reward_clip_min;
     }
     if (env->reward_clip_max > 0.0f && r_direct > env->reward_clip_max) {
         r_direct = env->reward_clip_max;
     }
-
-    // Distribute reward: all agents get the same team reward
     for (int a = 0; a < env->num_agents; a++) {
         env->rewards[a] = r_direct;
     }
 
-    // Control cost: penalize sensor slew to discourage rapid scanning
-    // slew_frac = angular distance moved / max possible angle (max_slew_rate * dt)
-    // cost = alpha_ctrl * slew_frac^2  (quadratic: small corrections cheap, big slews expensive)
-    if (env->alpha_ctrl > 0.0f) {
-        float max_angle = env->satellites[0].max_slew_rate * env->dt;
-        if (max_angle > 1e-8f) {
-            for (int a = 0; a < env->num_agents; a++) {
-                Satellite* sat = &env->satellites[a];
-                float dot = sat->prev_sensor_dir[0] * sat->sensor_dir[0]
-                          + sat->prev_sensor_dir[1] * sat->sensor_dir[1]
-                          + sat->prev_sensor_dir[2] * sat->sensor_dir[2];
-                dot = clampf(dot, -1.0f, 1.0f);
-                float angle = acosf(dot);  // actual angular change
-                float frac = clampf(angle / max_angle, 0.0f, 1.0f);
-                env->rewards[a] -= env->alpha_ctrl * frac * frac;
-            }
-        }
-    }
-
-    // Accumulate current episode stats separately from env->log. vec_log clears
-    // env->log every report_interval, so using it as the live accumulator makes
-    // episode_return depend on logging cadence instead of the episode.
+    // Episode totals kept apart from env->log, which vec_log clears at every report
     for (int a = 0; a < env->num_agents; a++) {
         env->episode_return_accum += env->rewards[a];
     }
     env->total_observations_accum += (float)total_observations;
 
-    PROF_END(env, reward);
-
-    // ── 6. Check termination ──
+    // 6. End of episode: log and reset
     if (done) {
         for (int a = 0; a < env->num_agents; a++) {
             env->terminals[a] = 1;
         }
 
-        // Finalise log
         float episode_return = env->episode_return_accum / (float)env->num_agents;
         env->log.episode_return += episode_return;
         env->log.episode_length += (float)env->tick;
         env->log.mean_step_reward += episode_return / fmaxf((float)env->tick, 1.0f);
         env->log.total_observations += env->total_observations_accum;
 
-        // Compute final uncertainty stats
         float sum_U = 0.0f, max_U = 0.0f;
         int above_threshold = 0;
         for (int i = 0; i < env->num_rso; i++) {
-            float U = surrogate_u_sum_now(&env->rsos[i], env);
+            float U = env->rsos[i].u_sum;
             sum_U += U;
             if (U > max_U) max_U = U;
             if (U > env->uncertainty_threshold) above_threshold++;
@@ -2826,6 +1621,7 @@ void c_step(OrbitalEyesSandbox* env) {
         float final_mean_U = sum_U / (float)env->num_rso;
         float final_frac_above = (float)above_threshold / (float)env->num_rso;
         env->log.mean_uncertainty += final_mean_U;
+        env->log.time_avg_uncertainty += (float)(env->u_mean_accum / (double)(env->tick > 0 ? env->tick : 1));
         env->log.max_uncertainty += max_U;
         env->log.fraction_above_threshold += final_frac_above;
         env->log.mean_age += mean_age / (float)env->num_rso;
@@ -2833,10 +1629,7 @@ void c_step(OrbitalEyesSandbox* env) {
         env->log.final_u_ratio += final_mean_U / fmaxf(env->U_ref, 1e-6f);
         env->log.u_ref += env->U_ref;
         float final_tail_badness = 0.0f;
-        float final_frac_above_for_badness = 0.0f;
-        float final_catalogue_badness = compute_catalogue_badness(
-            env, &final_tail_badness, &final_frac_above_for_badness);
-        (void)final_frac_above_for_badness;
+        float final_catalogue_badness = compute_catalogue_badness(env, &final_tail_badness);
         env->log.catalogue_badness += final_catalogue_badness;
         env->log.tail_badness += final_tail_badness;
         env->log.initial_mean_uncertainty += env->initial_mean_uncertainty;
@@ -2846,25 +1639,16 @@ void c_step(OrbitalEyesSandbox* env) {
 
         env->log.n += 1.0f;
         c_reset(env);
-        PROF_END(env, total_step);
-        env->prof_step_count++;
-        return;  // observations already rebuilt by c_reset
+        return;  // c_reset builds the observations
     }
 
-    // ── 7. Build observations ──
-    PROF_START(build_obs);
     compute_observations(env);
     set_was_my_target(env);
-    PROF_END(env, build_obs);
-
-    PROF_END(env, total_step);
-    env->prof_step_count++;
 }
 
-// ─── Render helpers ───
+// Rendering
 
-// Draw a wireframe cone from apex along direction with half-angle and length.
-// Uses line segments to form a conical wireframe. Neon look on dark background.
+// Wireframe cone from apex along direction with half-angle and length.
 static void draw_sensor_cone(Vector3 apex, float dir_x, float dir_y, float dir_z,
                               float half_angle, float length, int segments, Color col) {
     // Build a local frame: forward = dir, right and up perpendicular
@@ -2916,7 +1700,7 @@ static void draw_sensor_cone(Vector3 apex, float dir_x, float dir_y, float dir_z
     }
 }
 
-// ─── Render ───
+// Render
 // Diorama mode: all ECI km positions are scaled so Earth radius = 1.0 unit.
 // This keeps everything inside Raylib's default clip planes (near=0.01, far=1000).
 // Satellites/RSOs are drawn with exaggerated sizes for visibility.
@@ -2930,7 +1714,7 @@ static inline Vector3 eci_to_rl(float ex, float ey, float ez) {
 void c_render(OrbitalEyesSandbox* env) {
     if (!env->client) {
         SetConfigFlags(FLAG_MSAA_4X_HINT);
-        InitWindow(1920, 1080, "VISTA — SSA Sensor Scheduling");
+        InitWindow(1920, 1080, "Orbital Eyes — SSA Sensor Scheduling");
         if (env->render_fps <= 0) env->render_fps = 60;
         SetTargetFPS(env->render_fps);
         env->client = (Client*)calloc(1, sizeof(Client));
@@ -2960,7 +1744,7 @@ void c_render(OrbitalEyesSandbox* env) {
 
     Client* cl = env->client;
 
-    // ── Camera controls ──
+    // Camera controls
     float cam_speed = 0.04f;
     if (IsKeyDown(KEY_W)) cl->camera.target.z -= cam_speed;
     if (IsKeyDown(KEY_S)) cl->camera.target.z += cam_speed;
@@ -2993,25 +1777,14 @@ void c_render(OrbitalEyesSandbox* env) {
 
     BeginMode3D(cl->camera);
 
-    // ── Earth: wireframe globe (radius = 1.0 in diorama units) ──
+    // Earth: wireframe globe (radius = 1.0 in diorama units)
     DrawSphereWires((Vector3){0, 0, 0}, 1.0f, 24, 24, (Color){20, 60, 130, 200});
     DrawSphereWires((Vector3){0, 0, 0}, 1.003f, 16, 16, (Color){30, 80, 160, 100});
     // Equator ring
     DrawCircle3D((Vector3){0, 0, 0}, 1.005f, (Vector3){1, 0, 0}, 90.0f,
                  (Color){40, 100, 180, 220});
 
-    // Neon color palette (indexed by orbit_id for multi-orbit distinction)
-    Color orbit_colors[] = {
-        {0, 255, 200, 255},   // orbit 0: cyan-green (SSO default)
-        {255, 100, 255, 255}, // orbit 1: magenta
-        {255, 255, 0, 255},   // orbit 2: yellow
-        {0, 200, 255, 255},   // orbit 3: sky blue
-        {255, 150, 0, 255},   // orbit 4: orange
-        {100, 255, 50, 255},  // orbit 5: lime green
-        {180, 80, 255, 255},  // orbit 6: purple
-        {0, 255, 120, 255},   // orbit 7: spring green
-    };
-    int nsc = 8;
+    Color sensor_col = {0, 255, 200, 255};
 
     // Exaggerated visual sizes (in diorama units, 1 unit = 1 Earth radius)
     float sat_size  = 0.03f;   // satellite marker radius (50% of original)
@@ -3040,11 +1813,11 @@ void c_render(OrbitalEyesSandbox* env) {
         }
     }
 
-    // ── Satellites ──
+    // Satellites
     for (int i = 0; i < env->num_agents; i++) {
         Satellite* s = &env->satellites[i];
         Vector3 pos = eci_to_rl(s->pos[0], s->pos[1], s->pos[2]);
-        Color col = orbit_colors[s->orbit_id % nsc];
+        Color col = sensor_col;
 
         // Satellite body
         DrawSphereWires(pos, sat_size, 8, 8, col);
@@ -3076,12 +1849,12 @@ void c_render(OrbitalEyesSandbox* env) {
                          s->fov, cone_len, 16, cone_col);
     }
 
-    // ── RSOs: dual-shell visualization ──
+    // RSOs: dual-shell visualization
     // Outer shell = uncertainty level (cyan=low → magenta=high)
     // Inner shell = visibility status (green=visible to ≥1 sat, red=masked)
     for (int i = 0; i < env->num_rso; i++) {
         RSO* r = &env->rsos[i];
-        float U = surrogate_u_sum_now(r, env);
+        float U = r->u_sum;
 
         // Outer shell: binary threshold — cyan if below, magenta if above
         Color outer_col;
@@ -3121,21 +1894,21 @@ void c_render(OrbitalEyesSandbox* env) {
         }
     }
 
-    // ── Target lines: satellite → selected RSO ──
+    // Target lines: satellite → selected RSO
     for (int i = 0; i < env->num_agents; i++) {
         Satellite* s = &env->satellites[i];
-        if (env->action_mode == 0 && s->last_action >= 0 && s->last_action < env->num_rso) {
+        if (s->last_action >= 0 && s->last_action < env->num_rso) {
             RSO* target = &env->rsos[s->last_action];
             Vector3 sp = eci_to_rl(s->pos[0], s->pos[1], s->pos[2]);
             Vector3 rp = eci_to_rl(target->pos[0], target->pos[1], target->pos[2]);
-            Color link_col = orbit_colors[s->orbit_id % nsc]; link_col.a = 100;
+            Color link_col = sensor_col; link_col.a = 100;
             DrawLine3D(sp, rp, link_col);
         }
     }
 
     EndMode3D();
 
-    // ── HUD ──
+    // HUD
     int hx = 10, hy = 10;
     DrawRectangle(hx, hy, 420, 290, (Color){0, 0, 0, 170});
     Color txt = {200, 220, 240, 255};
@@ -3147,7 +1920,7 @@ void c_render(OrbitalEyesSandbox* env) {
     float mean_U = 0.0f, max_U = 0.0f;
     int above_thresh = 0, total_obs = 0, total_visible = 0;
     for (int i = 0; i < env->num_rso; i++) {
-        float U = surrogate_u_sum_now(&env->rsos[i], env);
+        float U = env->rsos[i].u_sum;
         mean_U += U;
         if (U > max_U) max_U = U;
         if (U > env->uncertainty_threshold) above_thresh++;
@@ -3157,8 +1930,8 @@ void c_render(OrbitalEyesSandbox* env) {
     mean_U /= (float)env->num_rso;
     float frac_above = (float)above_thresh / (float)env->num_rso;
 
-    snprintf(buf, sizeof(buf), "Agents: %d   RSOs: %d   Top-K: %d   Orbits: %d",
-             env->num_agents, env->num_rso, env->rso_top_k, env->num_orbits);
+    snprintf(buf, sizeof(buf), "Agents: %d   RSOs: %d   Top-K: %d",
+             env->num_agents, env->num_rso, env->rso_top_k);
     DrawText(buf, hx+10, hy+38, 16, (Color){0, 255, 200, 255});
 
     snprintf(buf, sizeof(buf), "Mean Uncertainty: %.3f", mean_U);
@@ -3178,10 +1951,6 @@ void c_render(OrbitalEyesSandbox* env) {
     snprintf(buf, sizeof(buf), "Visible to >= 1 sat: %d / %d   Masked: %d",
              total_visible, env->num_rso, env->num_rso - total_visible);
     DrawText(buf, hx+10, hy+146, 16, (Color){0, 255, 80, 255});
-
-    snprintf(buf, sizeof(buf), "Propagation: %s",
-             env->propagation_mode >= 1 ? "Keplerian+J2" : "Keplerian");
-    DrawText(buf, hx+10, hy+172, 14, (Color){140, 140, 160, 200});
 
     // Legend
     DrawRectangle(hx+10, hy+194, 10, 10, (Color){0, 255, 220, 255});
@@ -3204,7 +1973,7 @@ void c_render(OrbitalEyesSandbox* env) {
     EndDrawing();
 }
 
-// ─── Close ───
+// Close
 void c_close(OrbitalEyesSandbox* env) {
     if (env->client) {
         CloseWindow();
@@ -3215,12 +1984,8 @@ void c_close(OrbitalEyesSandbox* env) {
     free(env->rsos);
     free(env->steps_since_observed);
     free(env->top_k_indices);
-    free(env->priority_sort_indices);
-    free(env->priority_sort_values);
-    free(env->topk_out_indices);
-    free(env->topk_out_values);
-    free(env->base_priority);
+    free(env->sort_buffer);
     free(env->reachable_flags);
+    free(env->shortlist_score);
     free(env->reduction_buffer);
-    free(env->external_targets);
 }

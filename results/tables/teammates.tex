@@ -1,0 +1,25 @@
+% written by tools/tables.py (teammates) from results/evals; do not edit by hand
+\begin{table}[!t]
+\centering
+\caption{Phase III, 1,920 objects: the VISTA model with its teammate information delayed, lost or removed at evaluation. Change of the time-averaged catalogue mean uncertainty.}
+\label{tab:teammates}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Teammate tokens} & \textbf{vs scheduler} & \textbf{vs VISTA} \\
+\midrule
+As trained & $-7.3$\% & -- \\
+Delayed 1 step (5 s) & $-7.3$\% & $0.0$\% \\
+Delayed 6 steps (30 s) & $-7.1$\% & $+0.2$\% \\
+Delayed 12 steps (1 min) & $-7.2$\% & $+0.1$\% \\
+Delayed 60 steps (5 min) & $-7.4$\% & $0.0$\% \\
+Lost in 25\% of steps & $-7.3$\% & $0.0$\% \\
+Lost in 50\% of steps & $-7.1$\% & $+0.3$\% \\
+Frozen at the first step & $-7.3$\% & $+0.1$\% \\
+Removed (zeros) & $-7.3$\% & $0.0$\% \\
+\midrule
+Trained without teammate tokens & $-7.9$\% & $-0.6$\% \\
+\bottomrule
+\end{tabular}
+\end{table}
