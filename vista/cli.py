@@ -51,7 +51,9 @@ def main(argv=None):
     p.add_argument('--steps', type=int, help='Episode length (default: eval_steps of the config)')
     p.add_argument('--output', default='runs/eval')
     p.add_argument('--deterministic', action='store_true', help='Take the most likely action instead of sampling')
-    p.add_argument('--render', action='store_true')
+    p.add_argument('--render', action='store_true', help='Draw the episode in a window')
+    p.add_argument('--render-every', type=int, default=1, help='Draw one step in N')
+    p.add_argument('--frames', help='Folder for the drawn frames as PNG files (implies --render)')
     p.add_argument('--teammate-delay', type=int, default=0, help='Teammate tokens from this many steps earlier')
     p.add_argument('--teammate-drop', type=float, default=0.0, help='Chance per step that a teammate token is lost')
     p.add_argument('--teammate-zero', action='store_true', help='Remove all teammate information')
@@ -80,7 +82,7 @@ def main(argv=None):
                  deterministic=args.deterministic, teammate_delay=args.teammate_delay,
                  teammate_drop=args.teammate_drop, teammate_zero=args.teammate_zero,
                  snapshot_every=args.snapshot_every, rso_every=args.rso_every,
-                 record_every=args.record_every)
+                 record_every=args.record_every, render_every=args.render_every, frames=args.frames)
     else:
         from .runtime import register
         register()

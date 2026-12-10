@@ -8,6 +8,7 @@ rso_every, rso_trajectory.csv (the uncertainty of every object every rso_every s
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 import numpy as np
@@ -95,11 +96,12 @@ def record(rec, policy, seen, state, ep, step, mean_u, n, k):
 
 def evaluate(cfg, *, checkpoint=None, method=None, episodes=1, steps=None, render=False, output='runs/eval',
              seed=42, device='cpu', deterministic=False, teammate_delay=0, teammate_drop=0.0, teammate_zero=False,
-             snapshot_every=0, rso_every=0, record_every=0):
+             snapshot_every=0, rso_every=0, record_every=0, render_every=1, frames=None):
     """Run `episodes` episodes from seeds seed, seed+1, ... with a policy checkpoint or a classical method
     ('sched' or 'rollout'). snapshot_every > 0 also stores the episode state every that many steps, the
     starting states of Phase II training. rso_every (a multiple of 30) stores every object's uncertainty.
-    record_every > 0 records VISTA's internal states every that many steps (representation diagnostics)."""
+    record_every > 0 records VISTA's internal states every that many steps (representation diagnostics).
+    render draws one step in render_every; frames is a folder that receives every drawn frame as a PNG."""
     if episodes < 1 or (steps is not None and steps < 1):
         raise ValueError('episodes and steps must be positive')
     if rso_every % 30:
@@ -110,6 +112,10 @@ def evaluate(cfg, *, checkpoint=None, method=None, episodes=1, steps=None, rende
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f'{out} is not empty; choose a fresh output folder')
     out.mkdir(parents=True, exist_ok=True)
+    if frames:
+        Path(frames).mkdir(parents=True, exist_ok=True)
+        os.environ['VISTA_FRAMES'] = str(Path(frames).resolve())   # read by the window when it opens (envs/render.h)
+        render = True
     phase = phase_of(cfg)
     env_cls, binding = components(phase)
     kw = dict(cfg['env'])
@@ -201,7 +207,7 @@ def evaluate(cfg, *, checkpoint=None, method=None, episodes=1, steps=None, rende
                         decide_s += time.perf_counter() - t0
                         decisions += 1
                     obs, _, _, _, _ = env.step(action)
-                    if render:
+                    if render and step % render_every == 0:
                         env.render()
                 for rso in range(u.shape[1]):
                     final.writerow([ep, ep_seed, rso, float(u[0, rso]), float(age[0, rso])])

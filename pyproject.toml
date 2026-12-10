@@ -24,7 +24,7 @@ vista = "vista.cli:main"
 include = ["vista*"]
 
 [tool.setuptools.package-data]
-"vista.envs" = ["*.h"]
+"vista.envs" = ["*.h", "*.ttf"]
 "vista.envs.phase1" = ["*.c", "*.h"]
 "vista.envs.phase2" = ["*.c", "*.h"]
 

@@ -2,10 +2,10 @@
 
 Attention-based multi-agent reinforcement learning for space situational awareness sensor tasking.
 
-![Phase II with 48 sensors and 20,000 objects, then Phase III](assets/vista_showcase.gif)
+![Phase II: twelve space telescopes and 20,000 objects](assets/phase2.gif)
 
-*Phase II with 48 sensors and 20,000 objects, then the ground network of Phase III. Recorded with the first release
-(`v1.0`).*
+*Phase II. Twelve space telescopes recover a catalogue of 20,000 objects in twelve hours. Each dot is an object
+coloured by its uncertainty, and a gold line is a measurement.*
 
 Telescopes and radars that keep a catalogue of resident space objects up to date must decide, every few seconds,
 which object each sensor looks at next. A good choice is the object whose next measurement removes the most
@@ -40,6 +40,11 @@ classical methods, the training route, every trained model and every evaluation 
 Every setting is in [configs/](configs), one file per preset, with the Phase III tests in `configs/ablations/`.
 The same numbers as a table are in
 [results/tables/experiment_reproducibility.tex](results/tables/experiment_reproducibility.tex).
+
+![Phase III: two telescopes and two radars on the ground](assets/phase3.gif)
+
+*Phase III. Two telescopes and two radars on the ground follow 1,920 objects for five hours as the Earth turns. The
+telescopes only work at night.*
 
 ## Results
 
@@ -101,8 +106,18 @@ command takes half a minute and gives the first four rows of
 `SCHEDR-1920.episodes.csv`. [REPRODUCE.md](REPRODUCE.md) says what to expect on another CPU.
 
 `--classical sched` is the scheduler and `--classical rollout` the planner. `--set section.key=value` changes any
-setting of the preset, `vista list` prints the presets and `vista eval -h` the test options. `--render` opens a
-window and draws every object, so use it with small catalogues.
+setting of the preset, `vista list` prints the presets and `vista eval -h` the test options.
+
+`--render` draws the episode in a window. The animations above were recorded with `--frames`, which saves the drawn
+frames, and `tools/gif.py`:
+
+```bash
+.venv/bin/vista eval phase3_vista --checkpoint models/phase3/vista_1920_seed0.pt --set env.num_rso=1920 \
+    --render-every 24 --frames runs/frames --output runs/render
+.venv/bin/python tools/gif.py runs/frames phase3.gif
+```
+
+On a machine without a display, put `xvfb-run -a -s "-screen 0 1920x1080x24"` before the first command.
 
 ## Train
 
@@ -132,7 +147,7 @@ make figures      # results/figures
 | `vista/` | the package: simulators in C (`envs/phase1`, and `envs/phase2` for Phases II and III), policies, scheduler, rollout planner, imitation, evaluation, command line |
 | `configs/` | the six presets and the Phase III ablations, with their sweep spaces |
 | `scripts/` | training route, parallel evaluation, Phase II starting states, sweep driver |
-| `tools/` | comparisons, and the scripts that write the tables and figures |
+| `tools/` | comparisons, the scripts that write the tables and figures, and the GIF tool |
 | `results/` | every evaluation behind a reported number (`evals/`), the tables and figures made from them |
 | `tests/` | smoke test |
 

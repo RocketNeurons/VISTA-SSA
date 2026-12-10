@@ -294,12 +294,8 @@ typedef struct {
 } Log;
 
 // Rendering client
-typedef struct {
-    Camera3D camera;
-    float cam_yaw;
-    float cam_pitch;
-    float cam_dist;
-} Client;
+#include "../render.h"
+typedef Viewer Client;   // the window, opened by the first c_render
 
 typedef struct {
     Log log;                    // must be first
@@ -1646,338 +1642,73 @@ void c_step(OrbitalEyesSandbox* env) {
     set_was_my_target(env);
 }
 
-// Rendering
-
-// Wireframe cone from apex along direction with half-angle and length.
-static void draw_sensor_cone(Vector3 apex, float dir_x, float dir_y, float dir_z,
-                              float half_angle, float length, int segments, Color col) {
-    // Build a local frame: forward = dir, right and up perpendicular
-    float fx = dir_x, fy = dir_y, fz = dir_z;
-
-    // Pick an arbitrary non-parallel vector for cross product
-    float ux, uy, uz;
-    if (fabsf(fx) < 0.9f) { ux = 1; uy = 0; uz = 0; }
-    else                   { ux = 0; uy = 1; uz = 0; }
-
-    // right = normalize(forward × up_guess)
-    float rx, ry, rz;
-    vec3_cross(fx, fy, fz, ux, uy, uz, &rx, &ry, &rz);
-    float rlen = vec3_len(rx, ry, rz);
-    if (rlen < 1e-12f) return;
-    rx /= rlen; ry /= rlen; rz /= rlen;
-
-    // up = right × forward
-    vec3_cross(rx, ry, rz, fx, fy, fz, &ux, &uy, &uz);
-    float ulen = vec3_len(ux, uy, uz);
-    if (ulen < 1e-12f) return;
-    ux /= ulen; uy /= ulen; uz /= ulen;
-
-    float cone_radius = length * tanf(half_angle);
-    float tip_x = apex.x + fx * length;
-    float tip_y = apex.y + fy * length;
-    float tip_z = apex.z + fz * length;
-
-    Vector3 prev_ring = {0};
-    for (int i = 0; i <= segments; i++) {
-        float theta = 2.0f * PI * (float)i / (float)segments;
-        float ct = cosf(theta), st = sinf(theta);
-
-        Vector3 ring_pt = {
-            tip_x + cone_radius * (ct * rx + st * ux),
-            tip_y + cone_radius * (ct * ry + st * uy),
-            tip_z + cone_radius * (ct * rz + st * uz)
-        };
-
-        // Spoke line from apex to ring
-        if (i % (segments / 4) == 0) {
-            DrawLine3D(apex, ring_pt, col);
-        }
-        // Ring segment
-        if (i > 0) {
-            DrawLine3D(prev_ring, ring_pt, col);
-        }
-        prev_ring = ring_pt;
-    }
-}
-
-// Render
-// Diorama mode: all ECI km positions are scaled so Earth radius = 1.0 unit.
-// This keeps everything inside Raylib's default clip planes (near=0.01, far=1000).
-// Satellites/RSOs are drawn with exaggerated sizes for visibility.
-#define RENDER_SCALE (1.0f / EARTH_RADIUS_KM)
-// ECI(x,y,z) → Raylib Y-up (x, z, -y) scaled to diorama. We negate y→z so
-// the ECI +x/+y plane maps to Raylib +x/−z, keeping right-hand orientation.
-static inline Vector3 eci_to_rl(float ex, float ey, float ez) {
-    return (Vector3){ ex * RENDER_SCALE, ez * RENDER_SCALE, -ey * RENDER_SCALE };
-}
-
+// Render (the window is shared with the sensor networks: ../render.h). Objects are coloured by their uncertainty and
+// brighter when the sensor could see them. A gold line and flash mark a measurement, a faint line the object the
+// sensor is slewing to.
 void c_render(OrbitalEyesSandbox* env) {
-    if (!env->client) {
-        SetConfigFlags(FLAG_MSAA_4X_HINT);
-        InitWindow(1920, 1080, "Orbital Eyes — SSA Sensor Scheduling");
-        if (env->render_fps <= 0) env->render_fps = 60;
-        SetTargetFPS(env->render_fps);
-        env->client = (Client*)calloc(1, sizeof(Client));
-        env->client->cam_yaw   = 45.0f;
-        env->client->cam_pitch = 25.0f;
-        env->client->cam_dist  = 3.5f;  // ~3.5 Earth radii from center
-        env->client->camera = (Camera3D){
-            .position   = (Vector3){0, 2.0f, 3.0f},
-            .target     = (Vector3){0, 0, 0},
-            .up         = (Vector3){0, 1, 0},
-            .fovy       = 60.0f,
-            .projection = CAMERA_PERSPECTIVE,
-        };
-    }
+    if (!env->client) env->client = view_open(-12.0f, 10.0f, 3.7f, 0, env->render_fps);
+    Viewer* v = env->client;
+    view_controls(v);
+    Camera3D cam = view_camera(v, view_pos(env->satellites[0].pos));
+    view_begin(v, cam);
+    view_earth(cam, NULL, 0.0f);
 
-    if (IsKeyDown(KEY_ESCAPE)) exit(0);
-
-    // FPS control: = to increase, - to decrease (tap, not hold)
-    if (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)) {
-        env->render_fps = clampi(env->render_fps + 5, 1, 240);
-        SetTargetFPS(env->render_fps);
-    }
-    if (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT)) {
-        env->render_fps = clampi(env->render_fps - 5, 1, 240);
-        SetTargetFPS(env->render_fps);
-    }
-
-    Client* cl = env->client;
-
-    // Camera controls
-    float cam_speed = 0.04f;
-    if (IsKeyDown(KEY_W)) cl->camera.target.z -= cam_speed;
-    if (IsKeyDown(KEY_S)) cl->camera.target.z += cam_speed;
-    if (IsKeyDown(KEY_A)) cl->camera.target.x -= cam_speed;
-    if (IsKeyDown(KEY_D)) cl->camera.target.x += cam_speed;
-    if (IsKeyDown(KEY_UP))    cl->cam_pitch += 1.0f;
-    if (IsKeyDown(KEY_DOWN))  cl->cam_pitch -= 1.0f;
-    if (IsKeyDown(KEY_LEFT))  cl->cam_yaw   -= 1.0f;
-    if (IsKeyDown(KEY_RIGHT)) cl->cam_yaw   += 1.0f;
-
-    if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
-        Vector2 delta = GetMouseDelta();
-        cl->cam_yaw   -= delta.x * 0.3f;
-        cl->cam_pitch += delta.y * 0.3f;
-    }
-
-    cl->cam_dist += GetMouseWheelMove() * -0.3f;
-    if (cl->cam_dist < 1.5f)  cl->cam_dist = 1.5f;
-    if (cl->cam_dist > 20.0f) cl->cam_dist = 20.0f;
-    cl->cam_pitch = clampf(cl->cam_pitch, 5.0f, 89.0f);
-
-    float yaw_rad  = cl->cam_yaw   * DEG2RAD;
-    float pitch_rad = cl->cam_pitch * DEG2RAD;
-    cl->camera.position.x = cl->camera.target.x + cl->cam_dist * cosf(pitch_rad) * sinf(yaw_rad);
-    cl->camera.position.z = cl->camera.target.z + cl->cam_dist * cosf(pitch_rad) * cosf(yaw_rad);
-    cl->camera.position.y = cl->camera.target.y + cl->cam_dist * sinf(pitch_rad);
-
-    BeginDrawing();
-    ClearBackground((Color){4, 6, 14, 255});
-
-    BeginMode3D(cl->camera);
-
-    // Earth: wireframe globe (radius = 1.0 in diorama units)
-    DrawSphereWires((Vector3){0, 0, 0}, 1.0f, 24, 24, (Color){20, 60, 130, 200});
-    DrawSphereWires((Vector3){0, 0, 0}, 1.003f, 16, 16, (Color){30, 80, 160, 100});
-    // Equator ring
-    DrawCircle3D((Vector3){0, 0, 0}, 1.005f, (Vector3){1, 0, 0}, 90.0f,
-                 (Color){40, 100, 180, 220});
-
-    Color sensor_col = {0, 255, 200, 255};
-
-    // Exaggerated visual sizes (in diorama units, 1 unit = 1 Earth radius)
-    float sat_size  = 0.03f;   // satellite marker radius (50% of original)
-    float rso_scale = (env->render_rso_scale > 0.0f) ? env->render_rso_scale : 1.0f;
-    float rso_size  = 0.008f * rso_scale;  // RSO marker base radius, scaled
-    float cone_len  = env->enable_range_mask
-                        ? env->max_obs_range * RENDER_SCALE
-                        : 0.5f;  // sensor FOV cone length = actual observation range
-
-    // Pre-compute per-RSO visibility: can this RSO be seen by at least one
-    // satellite (not earth-occluded, not out of range)? Ignores sensor pointing.
-    int rso_visible_any[env->num_rso];
-    for (int i = 0; i < env->num_rso; i++) {
-        rso_visible_any[i] = 0;
-        RSO* r = &env->rsos[i];
-        for (int a = 0; a < env->num_agents && !rso_visible_any[i]; a++) {
-            Satellite* s = &env->satellites[a];
-            float dx = r->pos[0] - s->pos[0];
-            float dy = r->pos[1] - s->pos[1];
-            float dz = r->pos[2] - s->pos[2];
-            float dist = vec3_len(dx, dy, dz);
-            if (dist < 1e-6f) { rso_visible_any[i] = 1; continue; }
-            if (env->enable_earth_mask && earth_occluded(s->pos, r->pos)) continue;
-            if (env->enable_range_mask && dist > env->max_obs_range) continue;
-            rso_visible_any[i] = 1;
-        }
-    }
-
-    // Satellites
-    for (int i = 0; i < env->num_agents; i++) {
-        Satellite* s = &env->satellites[i];
-        Vector3 pos = eci_to_rl(s->pos[0], s->pos[1], s->pos[2]);
-        Color col = sensor_col;
-
-        // Satellite body
-        DrawSphereWires(pos, sat_size, 8, 8, col);
-        // Glow halo
-        Color glow = col; glow.a = 60;
-        DrawSphereWires(pos, sat_size * 1.6f, 6, 6, glow);
-
-        // Nadir line (satellite to Earth center)
-        Color nadir_col = col; nadir_col.a = 50;
-        DrawLine3D(pos, (Vector3){0, 0, 0}, nadir_col);
-
-        // Sensor boresight direction (convert to Raylib frame, normalize only)
-        Vector3 bore_dir = eci_to_rl(s->sensor_dir[0], s->sensor_dir[1], s->sensor_dir[2]);
-        // eci_to_rl applies RENDER_SCALE so re-normalize the direction
-        float bd_len = sqrtf(bore_dir.x*bore_dir.x + bore_dir.y*bore_dir.y + bore_dir.z*bore_dir.z);
-        if (bd_len > 1e-9f) { bore_dir.x /= bd_len; bore_dir.y /= bd_len; bore_dir.z /= bd_len; }
-
-        // Boresight line
-        Vector3 bore_end = {
-            pos.x + bore_dir.x * cone_len * 1.5f,
-            pos.y + bore_dir.y * cone_len * 1.5f,
-            pos.z + bore_dir.z * cone_len * 1.5f
-        };
-        DrawLine3D(pos, bore_end, col);
-
-        // FOV cone (wireframe)
-        Color cone_col = col; cone_col.a = 200;
-        draw_sensor_cone(pos, bore_dir.x, bore_dir.y, bore_dir.z,
-                         s->fov, cone_len, 16, cone_col);
-    }
-
-    // RSOs: dual-shell visualization
-    // Outer shell = uncertainty level (cyan=low → magenta=high)
-    // Inner shell = visibility status (green=visible to ≥1 sat, red=masked)
-    for (int i = 0; i < env->num_rso; i++) {
-        RSO* r = &env->rsos[i];
-        float U = r->u_sum;
-
-        // Outer shell: binary threshold — cyan if below, magenta if above
-        Color outer_col;
-        if (U > env->uncertainty_threshold) {
-            outer_col = (Color){255, 0, 180, 200};   // magenta
-        } else {
-            outer_col = (Color){0, 255, 220, 200};   // cyan
-        }
-
-        // Inner shell: visibility binary
-        //   Visible to ≥1 satellite → bright green
-        //   Masked (earth-occluded / out-of-range) → dim gray-blue
-        Color inner_col;
-        if (rso_visible_any[i]) {
-            inner_col = (Color){0, 255, 80, 255};   // neon green
-        } else {
-            inner_col = (Color){60, 60, 80, 140};   // dim gray-blue (clearly not magenta)
-        }
-
-        Vector3 pos = eci_to_rl(r->pos[0], r->pos[1], r->pos[2]);
-        float sz = rso_size + r->size * 0.003f * rso_scale;
-
-        // Override colors when actively being observed: orange
-        if (r->num_agents_observing > 0) {
-            outer_col = (Color){255, 160, 0, 255};   // bright orange
-            inner_col = (Color){255, 200, 50, 255};   // warm yellow-orange
-        }
-
-        // Outer wireframe (uncertainty / observed)
-        DrawSphereWires(pos, sz * 1.6f, 6, 6, outer_col);
-        // Inner wireframe (visibility / observed)
-        DrawSphereWires(pos, sz, 5, 5, inner_col);
-
-        // If actively being observed this step, add orange pulse
-        if (r->num_agents_observing > 0) {
-            DrawSphereWires(pos, sz * 2.2f, 4, 4, (Color){255, 180, 30, 120});
-        }
-    }
-
-    // Target lines: satellite → selected RSO
-    for (int i = 0; i < env->num_agents; i++) {
-        Satellite* s = &env->satellites[i];
+    float range = (env->enable_range_mask ? env->max_obs_range : 3000.0f) / EARTH_RADIUS_KM;
+    for (int a = 0; a < env->num_agents; a++) {
+        Satellite* s = &env->satellites[a];
+        Vector3 p = view_pos(s->pos), d = view_dir(s->sensor_dir);
+        DrawLine3D(p, (Vector3){p.x + d.x * range, p.y + d.y * range, p.z + d.z * range}, Fade(VIEW_TELESCOPE, 0.2f));
         if (s->last_action >= 0 && s->last_action < env->num_rso) {
-            RSO* target = &env->rsos[s->last_action];
-            Vector3 sp = eci_to_rl(s->pos[0], s->pos[1], s->pos[2]);
-            Vector3 rp = eci_to_rl(target->pos[0], target->pos[1], target->pos[2]);
-            Color link_col = sensor_col; link_col.a = 100;
-            DrawLine3D(sp, rp, link_col);
+            RSO* r = &env->rsos[s->last_action];
+            if (s->observed_any && r->num_agents_observing > 0) view_beam(v, p, view_pos(r->pos), VIEW_GOLD);
+            else DrawLine3D(p, view_pos(r->pos), Fade(VIEW_TELESCOPE, 0.35f));
         }
+        view_sensor(v, (Vector3){1.004f * p.x, 1.004f * p.y, 1.004f * p.z}, VIEW_TELESCOPE);
     }
 
+    float scale = env->render_rso_scale > 0.0f ? env->render_rso_scale : 1.0f;
+    float size = 0.03f * scale * view_clamp(sqrtf(2000.0f / (float)env->num_rso), 0.45f, 2.0f);
+    float mean_u = 0.0f;
+    int in_view = 0, measured = 0;
+    view_dots_begin();
+    for (int i = 0; i < env->num_rso; i++) {
+        RSO* r = &env->rsos[i];
+        int seen = 0;   // above the horizon and within range of the sensor
+        for (int a = 0; a < env->num_agents && !seen; a++) {
+            Satellite* s = &env->satellites[a];
+            float d = vec3_len(r->pos[0] - s->pos[0], r->pos[1] - s->pos[1], r->pos[2] - s->pos[2]);
+            seen = !(env->enable_earth_mask && earth_occluded(s->pos, r->pos))
+                && !(env->enable_range_mask && d > env->max_obs_range);
+        }
+        Vector3 p = view_pos(r->pos);
+        Color c = view_ramp(r->u_sum);
+        c.a = seen ? 255 : 80;
+        view_dot(v, cam, p, size, c);
+        if (r->num_agents_observing > 0) {
+            view_dot(v, cam, p, 4.0f * size, VIEW_GOLD);
+            measured++;
+        }
+        in_view += seen;
+        mean_u += r->u_sum;
+    }
+    for (int a = 0; a < env->num_agents; a++) {
+        Vector3 p = view_pos(env->satellites[a].pos);
+        view_dot(v, cam, (Vector3){1.012f * p.x, 1.012f * p.y, 1.012f * p.z}, 0.013f * v->dist, VIEW_TELESCOPE);
+    }
+    view_dots_end();
     EndMode3D();
 
-    // HUD
-    int hx = 10, hy = 10;
-    DrawRectangle(hx, hy, 420, 290, (Color){0, 0, 0, 170});
-    Color txt = {200, 220, 240, 255};
-    char buf[256];
-
-    snprintf(buf, sizeof(buf), "Step: %d / %d", env->tick, env->max_steps);
-    DrawText(buf, hx+10, hy+10, 20, txt);
-
-    float mean_U = 0.0f, max_U = 0.0f;
-    int above_thresh = 0, total_obs = 0, total_visible = 0;
-    for (int i = 0; i < env->num_rso; i++) {
-        float U = env->rsos[i].u_sum;
-        mean_U += U;
-        if (U > max_U) max_U = U;
-        if (U > env->uncertainty_threshold) above_thresh++;
-        if (env->rsos[i].num_agents_observing > 0) total_obs++;
-        if (rso_visible_any[i]) total_visible++;
-    }
-    mean_U /= (float)env->num_rso;
-    float frac_above = (float)above_thresh / (float)env->num_rso;
-
-    snprintf(buf, sizeof(buf), "Agents: %d   RSOs: %d   Top-K: %d",
-             env->num_agents, env->num_rso, env->rso_top_k);
-    DrawText(buf, hx+10, hy+38, 16, (Color){0, 255, 200, 255});
-
-    snprintf(buf, sizeof(buf), "Mean Uncertainty: %.3f", mean_U);
-    DrawText(buf, hx+10, hy+62, 16, (Color){100, 220, 255, 255});
-
-    snprintf(buf, sizeof(buf), "Max  Uncertainty: %.3f", max_U);
-    DrawText(buf, hx+10, hy+82, 16, (Color){100, 220, 255, 255});
-
-    snprintf(buf, sizeof(buf), "Above threshold: %d / %d (%.0f%%)",
-             above_thresh, env->num_rso, frac_above * 100.0f);
-    DrawText(buf, hx+10, hy+104, 16,
-             frac_above > 0.5f ? (Color){255, 80, 180, 255} : (Color){0, 255, 180, 255});
-
-    snprintf(buf, sizeof(buf), "Currently observed: %d RSOs", total_obs);
-    DrawText(buf, hx+10, hy+124, 16, (Color){255, 160, 0, 255});
-
-    snprintf(buf, sizeof(buf), "Visible to >= 1 sat: %d / %d   Masked: %d",
-             total_visible, env->num_rso, env->num_rso - total_visible);
-    DrawText(buf, hx+10, hy+146, 16, (Color){0, 255, 80, 255});
-
-    // Legend
-    DrawRectangle(hx+10, hy+194, 10, 10, (Color){0, 255, 220, 255});
-    DrawText("Low uncert.", hx+24, hy+193, 12, (Color){160, 180, 200, 200});
-    DrawRectangle(hx+120, hy+194, 10, 10, (Color){255, 0, 180, 255});
-    DrawText("High uncert.", hx+134, hy+193, 12, (Color){160, 180, 200, 200});
-    DrawRectangle(hx+240, hy+194, 10, 10, (Color){0, 255, 80, 255});
-    DrawText("Visible", hx+254, hy+193, 12, (Color){160, 180, 200, 200});
-    DrawRectangle(hx+310, hy+194, 10, 10, (Color){60, 60, 80, 255});
-    DrawText("Masked", hx+324, hy+193, 12, (Color){160, 180, 200, 200});
-    DrawRectangle(hx+10, hy+210, 10, 10, (Color){255, 160, 0, 255});
-    DrawText("Observed", hx+24, hy+209, 12, (Color){160, 180, 200, 200});
-
-    DrawText("Outer ring = uncertainty | Inner = visibility | Orange = observed",
-             hx+10, hy+228, 11, (Color){120, 120, 140, 180});
-
-    DrawText("RMB drag: orbit | Scroll: zoom | WASD: pan | Arrows: tilt | ESC: quit",
-             hx+10, hy+246, 13, (Color){100, 100, 120, 180});
-
-    EndDrawing();
+    char line2[64];
+    snprintf(line2, sizeof(line2), "%s objects", view_count(env->num_rso));
+    view_hud(v, env->num_agents == 1 ? "1 ground sensor" : "Ground sensors", line2, env->tick, env->max_steps, env->dt,
+             mean_u / (float)env->num_rso, measured, in_view);
+    view_end(v);
 }
 
 // Close
 void c_close(OrbitalEyesSandbox* env) {
     if (env->client) {
-        CloseWindow();
-        free(env->client);
+        view_close(env->client);
         env->client = NULL;
     }
     free(env->satellites);
