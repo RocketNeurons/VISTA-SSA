@@ -125,7 +125,7 @@ are the tables of `results/tables`, written by `make tables`.
 - Imitation alone: `IMITEVAL-r1920-{vista,lstm,3m-vista}` (`phase3/imitation_*`).
 
 **Timing** (`results/timing.csv`, table `timing`): median time per decision of the whole team on one core of an
-Intel Xeon 6767P, 300 timed steps per method.
+Intel Xeon 6767P, 300 timed steps per method (200 in Phase II).
 
 ## Code version and other machines
 

@@ -195,8 +195,9 @@ def timing():
         rows.append(f"{phase} & {int(g.sensors.iloc[0])} & {int(n):,}".replace(',', '{,}') + ' & '
                     + ' & '.join(cells) + ' \\\\')
     out = table('tab:timing', 'Time per decision of the whole sensor team in milliseconds, median over the timed '
-                'steps, one CPU core per method (Intel Xeon 6767P). The simulator step, shown for reference, includes '
-                'ranking the whole catalogue for the shortlists that every method uses.', '@{}lrrrrrrr@{}',
+                'steps, one CPU core per method (Intel Xeon 6767P). The 95th percentile is within 17\\% of the median for '
+                'the four methods. The simulator step, shown for reference, includes ranking the whole catalogue for '
+                'the shortlists that every method uses.', '@{}lrrrrrrr@{}',
                 'Phase & Sensors & Objects & VISTA & \\shortstack[r]{Flat\\\\LSTM} & Scheduler & Planner & '
                 '\\shortstack[r]{Simulator\\\\step} \\\\', rows, '2.3pt')
     return out.replace('[!t]', '[t]', 1)
