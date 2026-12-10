@@ -1,5 +1,8 @@
 # VISTA: An Attention-Based Multi-Agent Reinforcement Learning Architecture for Space Situational Awareness Sensor Tasking
 
+> This branch holds the code of the first submission (tag `v1.0`). The current version, which accompanies the
+> revised paper, is on the [`main`](https://github.com/RocketNeurons/VISTA-SSA/tree/main) branch.
+
 VISTA combines bounded entity-centric attention, a recurrent temporal core, and
 adaptive pointer selection over changing candidate sets. Each agent controls one
 sensor while encoding targets and teammates as entities, supporting
